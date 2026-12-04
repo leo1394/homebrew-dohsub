@@ -1,7 +1,7 @@
 class Dohsub < Formula
   desc "Local QX subscription server with private DNS-over-HTTPS node updates"
   homepage "https://github.com/leo1394/homebrew-dohsub"
-  version "0.2.8"
+  version "0.2.9"
   license all_of: ["MIT", "GPL-3.0-or-later"]
 
   head do
@@ -14,23 +14,23 @@ class Dohsub < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/leo1394/homebrew-dohsub/releases/download/v0.2.8/dohsub-aarch64-apple-darwin", using: :nounzip
-      sha256 "7954322fce588e7f5d003ed94ff8cf0265ca36986e55a216cff9fee7f3777d2e"
+      url "https://github.com/leo1394/homebrew-dohsub/releases/download/v0.2.9/dohsub-aarch64-apple-darwin", using: :nounzip
+      sha256 "d90cf5099cfbdd7236fea28e0fa1359eba61f55984c37c2860cedd846271a3fb"
     end
     on_intel do
-      url "https://github.com/leo1394/homebrew-dohsub/releases/download/v0.2.8/dohsub-x86_64-apple-darwin", using: :nounzip
-      sha256 "83fc063c01080c9abe21d68afdb41cde55c7d09294222a9602adec0c69b60736"
+      url "https://github.com/leo1394/homebrew-dohsub/releases/download/v0.2.9/dohsub-x86_64-apple-darwin", using: :nounzip
+      sha256 "7cc23679785f46a23d4f44629e7849562af4f6ef48a3940e78b4ee3417f6669e"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/leo1394/homebrew-dohsub/releases/download/v0.2.8/dohsub-aarch64-unknown-linux-gnu", using: :nounzip
-      sha256 "c460e2a2f89e4b6327ec9836cb20a42391395696fb9ac412649f8cbeb948ec02"
+      url "https://github.com/leo1394/homebrew-dohsub/releases/download/v0.2.9/dohsub-aarch64-unknown-linux-gnu", using: :nounzip
+      sha256 "6a0d26a0c752c34e54e3a4cbc7c74abd944fa30524842ab39a2e4ce84b9c9314"
     end
     on_intel do
-      url "https://github.com/leo1394/homebrew-dohsub/releases/download/v0.2.8/dohsub-x86_64-unknown-linux-gnu", using: :nounzip
-      sha256 "192028de17b582f293e5bf1db637c61f7de1fa158d69a762efa03b5670070fd5"
+      url "https://github.com/leo1394/homebrew-dohsub/releases/download/v0.2.9/dohsub-x86_64-unknown-linux-gnu", using: :nounzip
+      sha256 "3ce646d1d2c742abd096fb5655be32a8cdab610f37398700a63a839fd6405a86"
     end
   end
 
