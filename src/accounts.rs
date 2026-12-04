@@ -46,7 +46,7 @@ fn roll(accounts:&mut [Account],now:u64)->Result<bool>{let mut changed=false;
 }
 fn load_current(dir:&Path)->Result<Vec<Account>>{let mut accounts:Vec<Account>=store::load(&dir.join("accounts.json"))?;if roll(&mut accounts,store::now())?{save(dir,&accounts)?;}Ok(accounts)}
 pub fn load(dir:&Path)->Result<Vec<Account>>{let _lock=store::Lock::acquire(&dir.join("accounts.lock"),true)?;load_current(dir)}
-fn display_time(value:u64)->Option<String>{if value==0{return None;}let stamp=value as libc::time_t;let mut tm:libc::tm=unsafe{std::mem::zeroed()};let mut buffer=[0i8;64];unsafe{if libc::localtime_r(&stamp,&mut tm).is_null(){return None;}libc::strftime(buffer.as_mut_ptr(),buffer.len(),c"%Y-%m-%d %H:%M:%S %z".as_ptr(),&tm);Some(std::ffi::CStr::from_ptr(buffer.as_ptr()).to_string_lossy().into_owned())}}
+fn display_time(value:u64)->Option<String>{if value==0{return None;}let stamp=value as libc::time_t;let mut tm:libc::tm=unsafe{std::mem::zeroed()};let mut buffer=[0 as libc::c_char;64];unsafe{if libc::localtime_r(&stamp,&mut tm).is_null(){return None;}libc::strftime(buffer.as_mut_ptr(),buffer.len(),c"%Y-%m-%d %H:%M:%S %z".as_ptr(),&tm);Some(std::ffi::CStr::from_ptr(buffer.as_ptr()).to_string_lossy().into_owned())}}
 fn gb(bytes:u64)->f64{((bytes as f64/1073741824.0)*1_000_000.0).round()/1_000_000.0}
 pub fn by_token(dir:&Path,token:&str)->Result<Option<Account>>{Ok(load(dir)?.into_iter().find(|a|a.enabled && equal(&a.token,token)))}
 pub fn equal(a:&str,b:&str)->bool{a.len()==b.len() && a.bytes().zip(b.bytes()).fold(0,|v,(a,b)|v|(a^b))==0}
