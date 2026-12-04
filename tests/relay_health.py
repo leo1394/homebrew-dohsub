@@ -57,15 +57,15 @@ def main():
                 time.sleep(.05)
             assert (state/'control.sock').exists(), 'Isolated daemon startup timed out'
             wait(lambda v:v['relay_health'] and next(iter(v['relay_health'].values()))['dns_state']=='retrying')
-            assert status()['published_node_count']==0, 'Listener alone was published as DNS-ready'
+            assert status()['published_node_count']==1 and status()['status']=='partial'
             local_http=urllib.request.build_opener(urllib.request.ProxyHandler({}))
             token=(state/'token').read_text().strip()
             url=f'http://127.0.0.1:{port}/sub/{token}/nodes.conf?format=yaml'
-            try:local_http.open(url,timeout=2);raise AssertionError('Unavailable relay published')
-            except urllib.error.HTTPError as error:assert error.code==503
+            with local_http.open(url,timeout=2) as response:
+                assert '127.0.0.1' in response.read().decode()
 
             flag.unlink()
-            ready=wait(lambda v:v['published_node_count']==1)
+            ready=wait(lambda v:next(iter(v['relay_health'].values()))['dns_state']=='ready')
             relay=next(iter(ready['relay_health'].values()))
             assert relay['upstream']=='unverified' and relay['last_success']==0
             assert relay['recovery_state']=='ready' and relay['tcp_retry_at']==0
@@ -97,10 +97,11 @@ def main():
             initial=relay['dns_expires']
             wait(lambda v:next(iter(v['relay_health'].values()))['dns_expires']>initial,10)
             flag.touch()
-            wait(lambda v:v['published_node_count']==0,15)
+            outage=wait(lambda v:next(iter(v['relay_health'].values()))['dns_expires']<=time.time() and next(iter(v['relay_health'].values()))['dns_state']=='retrying',15)
+            assert outage['published_node_count']==1
             assert process.poll() is None, 'DNS outage killed the service'
             flag.unlink()
-            wait(lambda v:v['published_node_count']==1,15)
+            wait(lambda v:next(iter(v['relay_health'].values()))['dns_state']=='ready',15)
             command('stop');process.wait(timeout=15)
             assert process.returncode==0
             diagnostic=state/'relay-diagnostics.jsonl'
@@ -111,7 +112,7 @@ def main():
             assert any(row['health']['recovery_state']=='cooldown' for row in rows)
             assert all(row['pid']==process.pid and row['time']>0 for row in rows)
             assert token not in diagnostic.read_text() and key not in diagnostic.read_text()
-            print('Relay health: cold outage visible, automatic recovery, proactive TTL refresh, expired DNS withheld, graceful stop passed')
+            print('Relay health: cold outage visible, automatic recovery, proactive TTL refresh, stable subscription during DNS expiry, graceful stop passed')
         finally:
             if process.poll() is None:
                 try:command('stop');process.wait(timeout=15)

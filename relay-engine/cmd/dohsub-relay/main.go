@@ -14,6 +14,7 @@ import (
  "time"
  "syscall"
  S "github.com/sagernet/sing-shadowsocks/shadowaead_2022"
+ A "github.com/sagernet/sing-shadowsocks/shadowaead"
  M "github.com/sagernet/sing/common/metadata"
  "lukechampine.com/blake3"
 )
@@ -71,6 +72,7 @@ func methodForNode(cfg config)(SS.Method,[]byte,bool,error){
   method="2022-blake3-aes-128-gcm";if len(user)==32{method="2022-blake3-aes-256-gcm"};if (len(user)!=16 && len(user)!=32)||len(server)!=len(user){return nil,nil,false,errors.New("invalid key lengths")}
   password=cfg.Node.Auth.Server+":"+cfg.Node.Auth.User
  }
+ if cfg.Node.Protocol=="ss" {valid:=false;for _,name:=range A.List{if name==method{valid=true}};if !valid{return nil,nil,false,errors.New("unsupported method")};m,e:=A.New(method,nil,password);return m,nil,false,e}
  if !papaya && (cfg.Node.Protocol!="ss2022" || (method!="2022-blake3-aes-128-gcm" && method!="2022-blake3-aes-256-gcm")){return nil,nil,false,errors.New("unsupported method")}
  m,e:=S.NewWithPassword(method,password,time.Now);if e!=nil{return nil,nil,false,errors.New("invalid keys")}
  if papaya {m.(*S.Method).SetTCPContexts("papaya v1 identity subkey","papaya v1 session subkey")}
@@ -80,7 +82,7 @@ func main(){
  if len(os.Args)==2 && os.Args[1]=="--probe"{probeMain();return}
  parent:=os.Getppid();go func(){for{time.Sleep(time.Second);if syscall.Getppid()!=parent{os.Exit(0)}}}()
  var cfg config
- if json.NewDecoder(io.LimitReader(os.Stdin,1048576)).Decode(&cfg)!=nil || (cfg.Node.Protocol!="papaya" && cfg.Node.Protocol!="ss2022") || cfg.ListenPort<1 || cfg.ListenPort>65535 || cfg.Resolver=="" || cfg.Interface=="" || cfg.Username=="" || cfg.Password=="" || len(cfg.Node.Params)!=0 {os.Exit(2)}
+ if json.NewDecoder(io.LimitReader(os.Stdin,1048576)).Decode(&cfg)!=nil || (cfg.Node.Protocol!="papaya" && cfg.Node.Protocol!="ss2022" && cfg.Node.Protocol!="ss") || cfg.ListenPort<1 || cfg.ListenPort>65535 || cfg.Resolver=="" || cfg.Interface=="" || cfg.Username=="" || cfg.Password=="" || len(cfg.Node.Params)!=0 {os.Exit(2)}
  if cfg.MaxConnections==0{cfg.MaxConnections=256};if cfg.MaxConnections<16 || cfg.MaxConnections>4096{os.Exit(2)}
  if _,_,_,err:=methodForNode(cfg);err!=nil{os.Exit(2)}
  l,e:=net.Listen("tcp",net.JoinHostPort("127.0.0.1",strconv.Itoa(cfg.ListenPort)));if e!=nil{os.Exit(3)};defer l.Close();fmt.Println("READY")

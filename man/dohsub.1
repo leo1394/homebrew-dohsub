@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH dohsub 1  "dohsub 0.2.8"
+.TH dohsub 1  "dohsub 0.2.9"
 .SH NAME
 dohsub \- Serve a local QX subscription with automatically updated DoH\-resolved IPv4 addresses.
 .SH SYNOPSIS
@@ -15,6 +15,12 @@ Print version and repository (no network)
 \fB\-h\fR, \fB\-\-help\fR
 Print help
 .SH SUBCOMMANDS
+.TP
+dohsub\-subscription(1)
+Manage authenticated subscriptions and cumulative traffic quotas
+.TP
+dohsub\-source(1)
+Manage remote SS subscription sources and synchronization
 .TP
 dohsub\-run(1)
 Run in the foreground for launchd/systemd supervision; uses the exact saved port
@@ -50,7 +56,7 @@ dohsub\-refresh(1)
 Load staged nodes and queue one immediate DNS refresh, bypassing backoff once
 .TP
 dohsub\-remove(1)
-Remove one node by exact tag, with a one\-level backup; reload if running
+Remove one node by UUID or unambiguous exact tag; reload if running
 .TP
 dohsub\-copy\-resource(1)
 Copy the private QX server_remote subscription line to the clipboard
@@ -81,11 +87,11 @@ Examples:
 
 macOS and Linux. curl is required for HTTPS. State: ~/.dohsub (private).
 .SH VERSION
-v0.2.8
+v0.2.9
 .SH DESCRIPTION
 The resident service binds only to 127.0.0.1. It resolves unique node hostnames using
-HTTPS GET with an RFC 8484 DNS wire query, then publishes QX Shadowsocks nodes with
-public IPv4 addresses. It does not route traffic or change system DNS.
+HTTPS GET with an RFC 8484 DNS wire query, then publishes authenticated SOCKS5 gateway nodes. Selected traffic is forwarded
+to its fixed upstream with per-subscription accounting. System DNS is unchanged.
 .SH EXAMPLES
 .nf
 chmod 600 ~/Downloads/nodes.txt
@@ -95,6 +101,9 @@ dohsub start
 dohsub copy-resource
 dohsub config --list
 dohsub refresh
+dohsub source add --name provider-a --url-file ~/Downloads/subscription-url.txt
+dohsub source sync
+dohsub source list
 dohsub stop
 .fi
 Paste the copied line into QX [server_remote] and refresh in QX.
@@ -109,6 +118,10 @@ import indicators. HOME supplies the default state and installer prefix.
 ~/.dohsub/config.json: cached DoH URL, port and optional interface.
 .br
 ~/.dohsub/nodes.json: staged nodes. nodes.previous.json: one-step backup.
+.br
+~/.dohsub/sources.json: private source URLs, UUIDs and refresh status.
+.br
+~/.dohsub/autoip-health.json: expiring node probe results.
 .br
 ~/.dohsub/runtime.json: active snapshot. dns-cache.json: TTL cache and retry state.
 .br
@@ -137,3 +150,27 @@ Protect the printed subscription URL and clipboard contents: they authorize
 reading node credentials. The token is not printed by list or diagnostics.
 .SH SEE ALSO
 curl(1), ssh(1)
+
+.SH SOURCES
+Sources accept HTTPS native SS subscriptions. Refresh failure retains the previous
+snapshot. Source sync changes only its own nodes, leaving staged local edits alone.
+Nodes have persistent UUIDs; duplicate output names receive UUID suffixes.
+Use source set UUID to rotate URLs without recreating identities.
+Use remove UUID for ambiguous names; source remove UUID removes only that source.
+
+.SH SUBSCRIPTIONS AND QUOTAS
+subscription create --name NAME --quota G creates an independent URL/identity.
+subscription list shows usage; subscription url UUID prints the private URL.
+subscription quota UUID --quota G changes the recurring monthly upload+download ceiling;
+zero means unlimited. subscription add-quota UUID --quota G adds to a finite
+ceiling without clearing usage. All --quota values use G (1024^3 bytes);
+10, 10G and 1.5G are accepted. Stored counters remain in bytes.
+Finite quotas renew monthly on the creation day; short months use their last day.
+Unlimited usage resets by calendar month. Unused quota does not carry over.
+List includes GB usage, creation time and current cycle boundaries.
+subscription revoke UUID disables authentication and disconnects active traffic.
+Usage is charged durably before forwarding; failed writes do not refund bytes.
+All outputs use the local authenticated gateway. Existing clients must refresh.
+Previously distributed direct upstream credentials cannot be revoked locally.
+Irregular GET cadence triggers coalesced source refreshes with a 60-second cooldown;
+responses wait at most nine seconds before returning the current snapshot.

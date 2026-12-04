@@ -57,6 +57,7 @@ struct Diagnostics {dir:std::path::PathBuf,warned:bool}
 impl Diagnostics {
     fn new(dir:std::path::PathBuf)->Self {Self{dir,warned:false}}
     fn append(&self,data:&[u8])->Result<()> {
+        let _lock=crate::store::Lock::acquire(&self.dir.join("relay-diagnostics.lock"),true)?;
         use std::{fs::{self,OpenOptions},os::unix::fs::{OpenOptionsExt,MetadataExt}};
         let path=self.dir.join("relay-diagnostics.jsonl");
         let mut file=OpenOptions::new().append(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(&path)?;
@@ -73,7 +74,7 @@ impl Diagnostics {
         if self.append(&data).is_err() && !self.warned {self.warned=true;eprintln!("time={} relay diagnostics unavailable; check private log permissions and disk space",crate::store::now());}
     }
 }
-pub struct Engines(Vec<Child>,pub Health);
+pub struct Engines(Vec<Child>,pub Health,pub std::collections::BTreeMap<String,Node>);
 impl Drop for Engines {fn drop(&mut self) {for child in &mut self.0 {let _=child.kill();let _=child.wait();}}}
 impl Engines {
     pub fn start(nodes:&[Node],config:&crate::store::Config)->Result<Self> {
@@ -84,9 +85,11 @@ impl Engines {
             if endpoint.host_str().and_then(|h|h.parse::<std::net::IpAddr>().ok()).is_none() {return Err(fail("Relay requires an IP-literal HTTPS DoH endpoint; no system DNS bootstrap"));}
         }
         let diagnostics=Arc::new(Mutex::new(Diagnostics::new(crate::store::home()?)));
-        let mut engines=Self(Vec::new(),Health::default());let mut ports=std::collections::HashSet::new();
+        let mut engines=Self(Vec::new(),Health::default(),Default::default());let mut ports=std::collections::HashSet::new();
         for node in nodes.iter().filter(|n|n.relay.is_some()) {
             if !ports.insert(node.port) {return Err(fail("Relay listen port collision; no engines left running"));}
+            let mut private=node.clone();for(k,v)in &mut private.options{if k=="password"{*v=crate::store::random_token()?;}}let node=&private;
+            engines.2.insert(node.uuid.clone(),node.clone());
             let exe=executable()?;
             let mut child=Command::new(exe).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_|fail("Missing dohsub-relay helper; build/install it next to dohsub"))?;
             let input=serde_json::json!({"resolver":std::env::current_exe()?,"interface":config.interface,"listen_port":node.port,"max_connections":config.relay_max_connections,"username":node.options.iter().find(|(k,_)|k=="username").map(|(_,v)|v),"password":node.options.iter().find(|(k,_)|k=="password").map(|(_,v)|v),"node":node.relay});

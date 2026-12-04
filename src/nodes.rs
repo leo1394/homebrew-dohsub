@@ -1,11 +1,11 @@
 use base64::{Engine, engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD}};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::{HashMap, HashSet}, net::Ipv4Addr};
+use std::{collections::HashSet, net::Ipv4Addr};
 use crate::{Result, fail};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Node { pub host: String, pub port: u16, pub options: Vec<(String, String)>, #[serde(default)] pub relay: Option<Value> }
+pub struct Node { #[serde(default)] pub uuid:String, #[serde(default)] pub source:String, #[serde(default)] pub upstream_id:String, pub host: String, pub port: u16, pub options: Vec<(String, String)>, #[serde(default)] pub relay: Option<Value> }
 impl Node {
     pub fn tag(&self) -> &str { self.options.iter().find(|(k,_)| k == "tag").map(|(_,v)|v.as_str()).unwrap_or("") }
     fn subscription_tag(&self)->String {
@@ -111,7 +111,7 @@ pub fn parse_line(line: &str, domain: Option<&str>) -> Result<Node> {
         if value == "<redacted>" || (key == "method" && !value.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')) { return Err(fail("Invalid method or redacted password")); }
     }
     if !keys.contains("tag") { options.push(("tag".into(), format!("{}:{}", host, port))); }
-    Ok(Node {host, port, options, relay: None})
+    Ok(Node {uuid:String::new(),source:String::new(),upstream_id:String::new(),host, port, options, relay: None})
 }
 fn json_node(value: &Value, domain: Option<&str>) -> Result<Option<Node>> {
     let obj = value.as_object().ok_or_else(|| fail("Expected a Shadowsocks node object"))?;
@@ -172,7 +172,7 @@ fn json_node(value: &Value, domain: Option<&str>) -> Result<Option<Node>> {
         }
         let options=vec![("username".into(),username),("password".into(),password), ("udp-relay".into(),"false".into()),("tag".into(),tag)];
         let mut upstream=value.clone();upstream["protocol"]=Value::String(protocol.into());
-        return Ok(Some(Node {host:"127.0.0.1".into(),port:listen,options,relay:Some(upstream)}));
+        return Ok(Some(Node {uuid:String::new(),source:String::new(),upstream_id:String::new(),host:"127.0.0.1".into(),port:listen,options,relay:Some(upstream)}));
     }
     match obj.get("enable") { Some(Value::Bool(false)) => return Ok(None), Some(v) if v.as_i64() == Some(0) => return Ok(None), None | Some(Value::Bool(true)) => (), Some(v) if v.as_i64() == Some(1) => (), _ => return Err(fail("Invalid enable flag")) }
     let port = obj.get("server_port").or_else(|| obj.get("port")).and_then(Value::as_u64).filter(|p| *p > 0 && *p <= 65535).ok_or_else(|| fail("Invalid server_port"))?;
@@ -191,8 +191,8 @@ pub fn parse_input(text: &str, domain: Option<&str>) -> Result<Report> {
     let mut seen = HashSet::new();
     let mut add = |index: usize, result: Result<Option<Node>>| {
         match result {
-            Ok(Some(n)) if seen.insert(n.tag().to_string()) => { report.rows.push((n.tag().into(),true,"accepted".into())); report.nodes.push(n); },
-            Ok(Some(_)) => { report.failures += 1; report.rows.push((format!("item {}",index),false,"duplicate tag in input".into())); },
+            Ok(Some(n)) if seen.insert(serde_json::to_string(&n).unwrap()) => { report.rows.push((n.tag().into(),true,"accepted".into())); report.nodes.push(n); },
+            Ok(Some(_)) => { report.failures += 1; report.rows.push((format!("item {}",index),false,"duplicate node in input".into())); },
             Ok(None) => report.rows.push((format!("item {}",index),true,"disabled; skipped".into())),
             Err(e) => { report.failures += 1; report.rows.push((format!("item {}",index),false,e.to_string())); }
         }
@@ -201,7 +201,7 @@ pub fn parse_input(text: &str, domain: Option<&str>) -> Result<Report> {
         let value: Value = serde_json::from_str(text).map_err(|_| fail("Malformed JSON; no private input was logged"))?;
         let array = value.as_array().ok_or_else(|| fail("Expected a servers JSON array"))?;
         if domain.is_some() && array.len() != 1 { return Err(fail("--domain requires exactly one input node")); }
-        for (i,v) in array.iter().enumerate() { add(i+1, json_node(v,domain)); }
+        for (i,v) in array.iter().enumerate() { add(i+1, json_node(v,domain).map(|n|n.map(|mut n|{n.upstream_id=v.get("id").filter(|v|v.is_string() || v.is_number()).map(|v|v.to_string()).unwrap_or_default();n}))); }
     } else {
         let lines = text.lines().enumerate().filter(|(_,s)| !s.trim().is_empty() && !s.trim_start().starts_with(['#',';'])).collect::<Vec<_>>();
         if domain.is_some() && lines.len() != 1 { return Err(fail("--domain requires exactly one input node")); }
@@ -211,25 +211,7 @@ pub fn parse_input(text: &str, domain: Option<&str>) -> Result<Report> {
     Ok(report)
 }
 pub fn merge(existing: &[Node], incoming: &[Node]) -> Vec<Node> {
-    let mut out = existing.to_vec(); let mut positions: HashMap<String,usize> = out.iter().enumerate().map(|(i,n)|(n.tag().into(),i)).collect();
-    for n in incoming {
-        let identity=|a:&Node,b:&Node| match (&a.relay,&b.relay) {
-            (Some(a),Some(b))=>{
-                let p=|v:&Value|v["protocol"].as_str().unwrap_or("").to_string();
-                a["id"].as_u64().is_some() && a["id"]==b["id"] && p(a)==p(b)
-            },_=>false
-        };
-        if let Some(i)=out.iter().position(|old|identity(old,n)) {
-            let mut updated=n.clone();updated.port=out[i].port;
-            for key in ["username","password","tag"] {
-                if let Some((_,old))=out[i].options.iter().find(|(k,_)|k==key) {
-                    if let Some((_,new))=updated.options.iter_mut().find(|(k,_)|k==key) {*new=old.clone();}
-                }
-            }
-            out[i]=updated;
-        } else if let Some(i)=positions.get(n.tag()) {out[*i]=n.clone();} else {positions.insert(n.tag().into(),out.len());out.push(n.clone());}
-    }
-    out
+    crate::identity::reconcile(existing,incoming)
 }
 #[cfg(test)] mod tests {
     use super::*;
@@ -240,7 +222,7 @@ pub fn merge(existing: &[Node], incoming: &[Node]) -> Vec<Node> {
         let native=json_node(&base,None).unwrap().unwrap();assert!(native.relay.is_none());assert!(native.render("8.8.8.8").starts_with("shadowsocks="));
         let mut relay=base.clone();relay["delivery"]="relay".into();let first=json_node(&relay,None).unwrap().unwrap();assert_eq!(first.relay.as_ref().unwrap()["protocol"],"ss2022");
         let mut changed=relay.clone();changed["alias"]="Renamed".into();changed["host"]="changed.example.com".into();
-        let next=json_node(&changed,None).unwrap().unwrap();let merged=merge(&[first.clone()],&[next]);assert_eq!(merged.len(),1);assert_eq!(merged[0].port,first.port);assert_eq!(merged[0].options,first.options);
+        let next=json_node(&changed,None).unwrap().unwrap();let merged=merge(&[first.clone()],&[next]);assert_eq!(merged.len(),1);assert_eq!(merged[0].port,first.port);assert_eq!(merged[0].options.iter().find(|(k,_)|k=="password"),first.options.iter().find(|(k,_)|k=="password"));assert_eq!(merged[0].tag(),"Renamed · Relay-51");
         let mut bad=base.clone();bad["password"]="not-base64".into();assert!(json_node(&bad,None).is_err());
         bad=base.clone();bad["protocol"]="papaya".into();assert!(json_node(&bad,None).is_err());
         bad=base.clone();bad["protocol"]="unknown".into();assert!(json_node(&bad,None).is_err());
@@ -257,7 +239,7 @@ pub fn merge(existing: &[Node], incoming: &[Node]) -> Vec<Node> {
         let merged=merge(&[decoded.clone()],&[a]);assert_eq!(merged.len(),2);assert!(merged[0]==decoded);
         let mut bad=value.clone();bad[0]["params"]=serde_json::json!({"ascii-first-request":false});assert_eq!(parse_input(&bad.to_string(),None).unwrap().failures,1);
     }
-    #[test] fn partial_and_merge() { let r=parse_input(&format!("{}\nbad\n{}",LINE,LINE),None).unwrap(); assert_eq!(r.nodes.len(),1); assert_eq!(r.failures,2); let a=parse_line(LINE,None).unwrap(); let b=parse_line(&LINE.replace("8443","8444"),None).unwrap(); assert!(merge(&[a],&[b.clone()])==vec![b]); }
+    #[test] fn partial_and_merge() { let r=parse_input(&format!("{}\nbad\n{}",LINE,LINE),None).unwrap(); assert_eq!(r.nodes.len(),1); assert_eq!(r.failures,2); let a=parse_line(LINE,None).unwrap(); let b=parse_line(&LINE.replace("8443","8444"),None).unwrap(); assert_eq!(merge(&[a],&[b]).len(),2); }
     #[test] fn ss_and_json() { let uri=format!("ss://{}@example.com:443#US1",STANDARD.encode("chacha20-ietf-poly1305:fixture-only")); assert_eq!(parse_line(&uri,None).unwrap().tag(),"US1"); let r=parse_input(r#"[{"hostname":"example.com","server_port":8443,"port":8443,"encryption":"chacha20-ietf-poly1305","password":"fixture-only","alias":"JP1","enable":1},{"enable":0}]"#,None).unwrap(); assert_eq!(r.nodes.len(),1); assert_eq!(r.failures,0); }
     #[test] fn json_ignores_provider_metadata() {
         let input=r#"[{"hostname":"relay.example.com","server_port":8443,"encryption":"chacha20-ietf-poly1305","password":"fixture-only","alias":"Example","enable":1}]"#;
@@ -278,7 +260,7 @@ pub fn merge(existing: &[Node], incoming: &[Node]) -> Vec<Node> {
     use super::*;
     #[test] fn mixed_yaml_preserves_types_and_hides_upstream_keys() {
         let native=parse_line("shadowsocks=8.8.8.8:443, method=aes-128-gcm, password=a\"b: #x, tag=Native, obfs=tls, obfs-host=example.com",None).unwrap();
-        let relay=Node {host:"127.0.0.1".into(),port:12345,options:vec![("tag".into(),"Relay".into()),("username".into(),"local".into()),("password".into(),"local-pass".into()),("udp-relay".into(),"false".into())],relay:Some(serde_json::json!({"auth":{"server_key":"never-export-this"}}))};
+        let relay=Node {uuid:String::new(),source:String::new(),upstream_id:String::new(),host:"127.0.0.1".into(),port:12345,options:vec![("tag".into(),"Relay".into()),("username".into(),"local".into()),("password".into(),"local-pass".into()),("udp-relay".into(),"false".into())],relay:Some(serde_json::json!({"auth":{"server_key":"never-export-this"}}))};
         let text=render_yaml(&[(&native,"8.8.4.4".into()),(&relay,"127.0.0.1".into())]).unwrap();
         let rows:Vec<Value>=text.lines().skip(1).map(|l|serde_json::from_str(l.trim().strip_prefix("- ").unwrap()).unwrap()).collect();
         assert_eq!(rows[0]["server"],"8.8.4.4");assert_eq!(rows[0]["password"],"a\"b: #x");assert_eq!(rows[0]["plugin-opts"]["mode"],"tls");

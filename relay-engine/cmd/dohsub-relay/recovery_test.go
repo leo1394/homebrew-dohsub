@@ -92,3 +92,11 @@ func TestMultipleAddressesShareDialBudget(t *testing.T){
  if err!=nil || conn!=left || calls!=2{t.Fatal("alternate address not attempted")}
  if dialErrorKind(&net.OpError{Err:syscall.ECONNREFUSED})!="refused" || dialErrorKind(context.DeadlineExceeded)!="timeout"{t.Fatal("TCP failure classification lost")}
 }
+
+func TestStandardAEADGatewayMethod(t *testing.T) {
+ cfg:=config{};cfg.Node.Protocol="ss";cfg.Node.Method="chacha20-ietf-poly1305";cfg.Node.Password="fixture"
+ method,_,papaya,err:=methodForNode(cfg)
+ if err!=nil || method==nil || papaya {t.Fatal("standard AEAD method unavailable")}
+ cfg.Node.Method="unsupported"
+ if _,_,_,err:=methodForNode(cfg);err==nil {t.Fatal("unsupported method accepted")}
+}

@@ -12,14 +12,15 @@ pub struct Address { pub ip: String, pub expires: u64 }
 pub struct Retry { pub failures: u32, pub next: u64, pub negative: bool }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Saved { doh: Option<String>, cache: BTreeMap<String, Address>, retries: BTreeMap<String, Retry> }
-struct State { probes:BTreeMap<String,(String,u64)>, relays: crate::relay::Health, runtime: Runtime, saved: Saved, revision: u64, force: bool, fetches: u64 }
+struct State { health:BTreeMap<String,crate::node_health::Health>, probes:BTreeMap<String,(String,u64)>, relays: crate::relay::Health, runtime: Runtime, saved: Saved, revision: u64, force: bool, fetches: u64 }
 type Shared = Arc<(Mutex<State>, Condvar)>;
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum Request { Status, Reload, Refresh, Stop }
+pub enum Request { Status, Reload, Refresh, SyncSources, Stop }
 pub fn request(dir: &Path, op: Request) -> Result<Value> {
     let mut stream=UnixStream::connect(dir.join("control.sock")).map_err(|error| std::io::Error::new(error.kind(),"dohsub is not running"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?; stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let timeout=if matches!(op,Request::SyncSources){1}else{5};
+    stream.set_read_timeout(Some(Duration::from_secs(timeout)))?; stream.set_write_timeout(Some(Duration::from_secs(timeout)))?;
     serde_json::to_writer(&mut stream,&op)?; stream.write_all(b"\n")?;
     let mut line=String::new(); BufReader::new(stream.take(1_048_577)).read_line(&mut line)?;
     let value:Value=serde_json::from_str(&line).map_err(|_| fail("Invalid daemon response"))?;
@@ -124,19 +125,20 @@ fn supervised_start(dir: &Path, config: &Config) -> Result<Option<u16>> {
     }
 }
 fn available(state: &State) -> Vec<(&Node,String)> {
-    let now=store::now();
-    state.runtime.nodes.iter().filter_map(|n| {
-        if n.relay.is_some() {if state.relays.lock().unwrap().get(&n.port).is_none_or(|r|r.dns_expires<=now) {return None;}std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127,0,0,1],n.port)),Duration::from_millis(20)).ok().map(|_|(n,n.host.clone()))} else if public_ip(&n.host) {Some((n,n.host.clone()))} else {state.saved.cache.get(&n.host).filter(|r|public_ip(&r.ip) && now<=r.expires.saturating_add(900)).map(|r|(n,r.ip.clone()))}
+    state.runtime.nodes.iter().filter(|n|crate::gateway::supported(n)).map(|n|{
+        let ip=if n.relay.is_some() || public_ip(&n.host){n.host.clone()}else{state.saved.cache.get(&n.host).map(|r|r.ip.clone()).unwrap_or_default()};(n,ip)
     }).collect()
+
 }
+fn s_health_unready(state:&State,n:&Node)->bool{state.health.get(&n.uuid).is_none_or(|h|h.status(store::now())!="reachable")}
 fn health(state: &State) -> Value {
     let nodes=available(state); let count=nodes.len();
     let relays=state.relays.lock().unwrap().clone();
-    let relay_failed=relays.values().any(|r|r.dns_expires<=store::now() || r.recovery_state!="ready" || matches!(r.upstream.as_str(),"dns_failed"|"interface_failed"|"tcp_failed"|"handshake_failed"|"io_failed"|"engine_exited"));
+    let relay_failed=state.runtime.nodes.iter().any(|n|s_health_unready(state,n)) || relays.values().any(|r|r.dns_expires<=store::now() || r.recovery_state!="ready" || matches!(r.upstream.as_str(),"dns_failed"|"interface_failed"|"tcp_failed"|"handshake_failed"|"io_failed"|"engine_exited"));
     let status=if state.runtime.nodes.is_empty() {"awaiting_import"} else if count==0 {"unavailable"} else if count<state.runtime.nodes.len() || relay_failed {"partial"} else {"ready"};
-    json!({"pid":std::process::id(),"port":state.runtime.config.port,"status":status,"node_count":state.runtime.nodes.len(),"published_node_count":count,"subscription_fetches":state.fetches,"relay_health":relays,
-        "nodes":state.runtime.nodes.iter().map(|n|json!({"tag":n.tag(),"host":n.host,"port":n.port,"published":nodes.iter().any(|(p,_)|p.tag()==n.tag())})).collect::<Vec<_>>(),
-        "autoip_health":state.runtime.nodes.iter().filter(|n|n.relay.is_none()).map(|n|{let found=available(state).into_iter().find(|(v,_)|v.tag()==n.tag()).and_then(|(_,ip)|state.probes.get(&probe_key(n,&ip)));json!({"tag":n.tag(),"state":found.filter(|(_,t)|store::now().saturating_sub(*t)<900).map(|(v,_)|v.as_str()).unwrap_or("unknown")})}).collect::<Vec<_>>(),
+    json!({"pid":std::process::id(),"port":state.runtime.config.port,"status":status,"node_count":state.runtime.nodes.len(),"published_node_count":count,"subscription_fetches":state.fetches,"relay_health":relays,"sources":store::home().ok().map(|dir|crate::sources::status(&dir)),"forwarding_configured":state.runtime.config.interface.is_some() && state.runtime.config.doh.as_ref().and_then(|v|url::Url::parse(v).ok()).and_then(|v|v.host_str().map(str::to_string)).is_some_and(|v|v.parse::<std::net::IpAddr>().is_ok()),
+        "nodes":state.runtime.nodes.iter().map(|n|json!({"uuid":n.uuid,"source":n.source,"tag":n.tag(),"host":n.host,"port":n.port,"health":state.health.get(&n.uuid).map(|h|h.status(store::now())).unwrap_or("recovering"),"transport_supported":crate::gateway::supported(n),"published":nodes.iter().any(|(p,_)|p.uuid==n.uuid)})).collect::<Vec<_>>(),
+        "autoip_health":state.runtime.nodes.iter().filter(|n|n.relay.is_none()).map(|n|json!({"uuid":n.uuid,"tag":n.tag(),"state":state.health.get(&n.uuid).map(|h|h.status(store::now())).unwrap_or("recovering")})).collect::<Vec<_>>(),
         "dns_retries":state.saved.retries.iter().map(|(h,r)|(h,json!({"failures":r.failures,"reason":if r.negative {"nxdomain_or_no_address"} else {"transient"},"retry_in_seconds":r.next.saturating_sub(store::now())}))).collect::<BTreeMap<_,_>>()})
 }
 fn retry_delay(negative: bool, failures: u32) -> u64 {
@@ -159,7 +161,7 @@ fn scheduler(dir: PathBuf, shared: Shared, stopped: Arc<AtomicBool>) {
                     let due=hosts.into_iter().filter(|h|force || (s.saved.cache.get(h).map(|v|v.expires).unwrap_or(0)<=now && s.saved.retries.get(h).map(|v|v.next).unwrap_or(0)<=now)).collect::<Vec<_>>();
                     break (s.runtime.config.clone(),due,s.revision);
                 }
-                let wait=if next==u64::MAX {Duration::from_secs(86400)} else {Duration::from_secs(next.saturating_sub(now).min(86400))};
+                let wait=if next==u64::MAX {Duration::from_secs(5)} else {Duration::from_secs(next.saturating_sub(now).min(5))};
                 s=cv.wait_timeout(s,wait).unwrap().0;
             }
         };
@@ -186,6 +188,7 @@ fn scheduler(dir: PathBuf, shared: Shared, stopped: Arc<AtomicBool>) {
         }
     }
 }
+#[cfg(test)]
 fn subscription_node(node:&Node,probe:Option<&(String,u64)>,now:u64)->Node {
     let mut result=node.clone();
     if node.relay.is_none() && probe.is_some_and(|(state,time)|state=="unreachable" && now.saturating_sub(*time)<900) {
@@ -195,27 +198,34 @@ fn subscription_node(node:&Node,probe:Option<&(String,u64)>,now:u64)->Node {
 }
 fn probe_key(node:&Node,ip:&str)->String {
     use sha2::{Digest,Sha256};
-    format!("{:x}",Sha256::digest(serde_json::to_vec(&(node,ip)).unwrap()))
+    format!("{:x}",Sha256::digest(serde_json::to_vec(&(&node.uuid,&node.host,node.port,node.options.iter().filter(|(k,_)|k!="tag").collect::<Vec<_>>(),&node.relay,ip)).unwrap()))
 }
 fn probe_loop(shared:Shared,stopped:Arc<AtomicBool>) {
+    let mut last=store::now();let mut environment_ok=false;let mut environment_next=0;
     while !stopped.load(Ordering::Relaxed) {
+        let config={let mut s=shared.0.lock().unwrap();let now=store::now();if now.saturating_sub(last)>30{ s.probes.retain(|_,(v,_)|v=="unreachable");environment_next=0;s.force=true;shared.1.notify_all();eprintln!("time={now} recovery: execution gap detected; DNS and health revalidation queued");}
+            let observations=available(&s).into_iter().map(|(n,ip)|{let fresh=if n.relay.is_some(){s.relays.lock().unwrap().get(&n.port).is_some_and(|r|r.dns_expires>now)}else{public_ip(&n.host) || s.saved.cache.get(&n.host).is_some_and(|r|r.expires>now)};let result=s.probes.get(&probe_key(n,&ip)).filter(|(_,t)|now.saturating_sub(*t)<300).map(|(v,_)|v.as_str()).unwrap_or("unknown");(n.uuid.clone(),if fresh{result.to_string()}else{"unknown".into()})}).collect::<Vec<_>>();
+            for(id,result)in observations{s.health.entry(id).or_default().observe(&result,now);}let ids=s.runtime.nodes.iter().map(|n|n.uuid.clone()).collect::<BTreeSet<_>>();s.health.retain(|id,_|ids.contains(id));
+            if let Ok(dir)=store::home(){let _=store::save(&dir.join("node-health.json"),&s.health);}s.runtime.config.clone()};
+        if store::now()>=environment_next{environment_ok=config.interface.is_some() && dns::preflight(&config,"example.com").is_ok();environment_next=store::now()+30;if !environment_ok{let mut s=shared.0.lock().unwrap();s.probes.retain(|_,(v,_)|v=="unreachable");for h in s.health.values_mut(){h.observe("unknown",store::now());}}}
         let jobs={let mut s=shared.0.lock().unwrap();
             let now=store::now();s.probes.retain(|_,(_,t)|now.saturating_sub(*t)<900);
-            available(&s).into_iter().filter(|(n,_)|n.relay.is_none()).filter_map(|(n,ip)|{
+            available(&s).into_iter().filter(|(n,ip)|!ip.is_empty() && (n.relay.is_some() || public_ip(&n.host) || s.saved.cache.get(&n.host).is_some_and(|r|r.expires>now))).filter_map(|(n,ip)|{
                 let key=probe_key(n,&ip);
-                if s.probes.get(&key).is_some_and(|(_,t)|now.saturating_sub(*t)<300) {return None;}
+                if s.probes.get(&key).is_some_and(|(v,t)|now.saturating_sub(*t)<if v=="unknown"{15}else{300}) {return None;}
                 Some((key,n.clone(),ip,s.runtime.config.interface.clone()))
             }).collect::<Vec<_>>()};
         for (key,node,ip,interface) in jobs {
             if stopped.load(Ordering::Relaxed) {return;}
             let option=|name:&str|node.options.iter().find(|(k,_)|k==name).map(|(_,v)|v.clone()).unwrap_or_default();
-            let result=(||->Result<String>{
-                if interface.is_none() || node.options.iter().any(|(k,_)|k=="obfs" || k=="obfs-host") {return Ok("unknown".into());}
+            let probe_started=store::now();
+            let mut result=(||->Result<String>{
+                if !environment_ok || store::now()>=environment_next || interface.is_none() || node.options.iter().any(|(k,_)|k=="obfs" || k=="obfs-host") {return Ok("unknown".into());}
                 let mut child=Command::new(crate::relay::executable()?).arg("--probe").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()?;
-                let input=json!({"IP":ip,"Port":node.port,"Interface":interface,"Method":option("method"),"Password":option("password")});
+                let input=json!({"IP":ip,"Port":node.port,"Interface":interface,"Method":option("method"),"Password":option("password"),"Node":node.relay,"Resolver":std::env::current_exe()?});
                 let sent=child.stdin.take().unwrap().write_all(input.to_string().as_bytes());
                 if sent.is_err() {let _=child.kill();let _=child.wait();return Ok("unknown".into());}
-                let deadline=Instant::now()+Duration::from_secs(18);
+                let deadline=Instant::now()+Duration::from_secs(30);
                 loop {
                     if child.try_wait()?.is_some() {break;}
                     if stopped.load(Ordering::Relaxed) || Instant::now()>=deadline {let _=child.kill();let _=child.wait();return Ok("unknown".into());}
@@ -225,27 +235,46 @@ fn probe_loop(shared:Shared,stopped:Arc<AtomicBool>) {
                 let value:Value=serde_json::from_slice(&output.stdout)?;
                 Ok(match value["result"].as_str(){Some("reachable")=>"reachable",Some("unreachable")=>"unreachable",_=>"unknown"}.into())
             })().unwrap_or_else(|_|"unknown".into());
-            shared.0.lock().unwrap().probes.insert(key,(result,store::now()));
+            if store::now().saturating_sub(probe_started)>35{result="unknown".into();environment_next=0;}
+            if result=="unreachable" && dns::preflight(&config,"example.com").is_err(){result="unknown".into();environment_ok=false;environment_next=store::now()+30;}
+            let mut s=shared.0.lock().unwrap();if !environment_ok{s.probes.retain(|_,(v,_)|v=="unreachable");for h in s.health.values_mut(){h.observe("unknown",store::now());}}
+            if s.runtime.nodes.iter().any(|n|n.uuid==node.uuid && probe_key(n,&ip)==key){if node.relay.is_some() && s.relays.lock().unwrap().get(&node.port).is_none_or(|r|r.upstream=="engine_exited" || r.recovery_state=="exhausted"){result="unreachable".into();}s.health.entry(node.uuid.clone()).or_default().observe(&result,store::now());s.probes.insert(key,(result,store::now()));}
+            if let Ok(dir)=store::home(){if store::save(&dir.join("autoip-health.json"),&s.probes).is_err(){eprintln!("Could not persist AutoIP health");}}
         }
+        last=store::now();
         for _ in 0..5 {if stopped.load(Ordering::Relaxed) {return;}thread::sleep(Duration::from_secs(1));}
     }
 }
-fn same_path(a: &str,b: &str)->bool {a.len()==b.len() && a.bytes().zip(b.bytes()).fold(0u8,|v,(x,y)|v|(x^y))==0}
-fn http_server(server: Arc<tiny_http::Server>, shared: Shared, token: String, stopped: Arc<AtomicBool>) {
+fn subscription_audit(dir:&Path,value:&Value)->Result<()> {
+    let path=dir.join("subscription-diagnostics.jsonl");let mut file=OpenOptions::new().create(true).append(true).mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(&path)?;let m=file.metadata()?;
+    if !m.is_file() || m.uid()!=unsafe{libc::geteuid()} || m.mode()&0o077!=0{return Err(fail("Invalid subscription diagnostic file"));}
+    if m.len()>4_194_304{drop(file);fs::rename(&path,dir.join("subscription-diagnostics.jsonl.1"))?;file=OpenOptions::new().create_new(true).append(true).mode(0o600).open(&path)?;}
+    serde_json::to_writer(&mut file,value)?;file.write_all(b"\n")?;Ok(())
+}
+fn http_server(server: Arc<tiny_http::Server>, shared: Shared, dir:std::path::PathBuf, gateway_port:u16, refresh:Arc<crate::refresh::Refresh>, stopped: Arc<AtomicBool>) {
     while !stopped.load(Ordering::Relaxed) {
         let Ok(request)=server.recv() else {break;};
+        let path=request.url().split('?').next().unwrap_or("");
+        let account=path.strip_prefix("/sub/").and_then(|v|v.strip_suffix("/nodes.conf")).and_then(|token|crate::accounts::by_token(&dir,token).ok().flatten());
+        let authenticated=account.is_some();
         let mut s=shared.0.lock().unwrap();
         let valid_host=format!("127.0.0.1:{}",s.runtime.config.port);
         let localhost=format!("localhost:{}",s.runtime.config.port);
         let host=request.headers().iter().find(|h|h.field.equiv("Host")).map(|h|h.value.as_str());
         let origin=request.headers().iter().any(|h|h.field.equiv("Origin"));
+        let valid_request=(host==Some(valid_host.as_str()) || host==Some(localhost.as_str())) && !origin && request.method()==&tiny_http::Method::Get && request.url().split_once('?').is_none_or(|(_,q)|q=="format=yaml");
+        if valid_request {if let Some(a)=account.as_ref().filter(|a|a.allowed()){if let Some(generation)=refresh.observe(&a.id,store::now()){drop(s);refresh.wait_result(generation);s=shared.0.lock().unwrap();}}}
         let (code,body,content_type)=if (host!=Some(valid_host.as_str()) && host!=Some(localhost.as_str())) || origin {(403,"Forbidden\n".into(),"text/plain")}
             else if request.method()!=&tiny_http::Method::Get && request.method()!=&tiny_http::Method::Head {(405,"Method not allowed\n".into(),"text/plain")}
             else if request.url()=="/health" {(200,health(&s).to_string(),"application/json")}
-            else if same_path(request.url().split('?').next().unwrap_or(""),&format!("/sub/{}/nodes.conf",token)) {
-                let owned=available(&s).into_iter().map(|(n,ip)|{
-                    let node=subscription_node(n,s.probes.get(&probe_key(n,&ip)),store::now());
-                    (node,ip)
+            else if let Some(account)=account {
+                if !account.allowed(){(403,"Subscription quota exhausted\n".into(),"text/plain")}else{
+                let names=crate::identity::display(&s.runtime.nodes);
+                let owned=available(&s).into_iter().filter(|(n,_)|crate::gateway::supported(n)).map(|(n,_ip)|{
+                    let display=names.iter().find(|v|v.uuid==n.uuid).unwrap_or(n);
+                    let mut node=display.clone();
+                    if s.health.get(&n.uuid).is_some_and(|h|h.status(store::now())=="unreachable") {for(k,v)in &mut node.options{if k=="tag"{v.push_str(if n.relay.is_some(){" · unreachable"}else{" · AutoIP · unreachable"});}}}
+                    (crate::gateway::project(&node,&account,gateway_port),"127.0.0.1".to_string())
                 }).collect::<Vec<_>>();
                 let nodes=owned.iter().map(|(n,ip)|(n,ip.clone())).collect::<Vec<_>>();
                 let query=request.url().split_once('?').map(|(_,q)|q);
@@ -258,7 +287,8 @@ fn http_server(server: Arc<tiny_http::Server>, shared: Shared, token: String, st
                     }
                 }
                 else {let body=nodes.iter().map(|(n,ip)|n.render(ip)).collect::<Vec<_>>().join("\n")+"\n"; if request.method()==&tiny_http::Method::Get {s.fetches+=1;} (200,body,"text/plain; charset=utf-8")}
-            } else {(404,"Not found\n".into(),"text/plain")};
+            }} else {(404,"Not found\n".into(),"text/plain")};
+        if valid_request && authenticated && path.starts_with("/sub/") {let entries=s.runtime.nodes.iter().map(|n|json!({"uuid":n.uuid,"supported":crate::gateway::supported(n),"health":s.health.get(&n.uuid).map(|h|h.status(store::now())).unwrap_or("recovering")})).collect::<Vec<_>>();let record=json!({"time":store::now(),"event":"subscription_response","status":code,"configured":s.runtime.nodes.len(),"returned":if code==200{available(&s).len()}else{0},"revision":s.revision,"nodes":entries});let _=subscription_audit(&dir,&record);}
         drop(s);
         let response=Response::from_string(body).with_status_code(StatusCode(code))
             .with_header(Header::from_bytes("Content-Type",content_type).unwrap())
@@ -284,16 +314,29 @@ fn serve_owned(dir: &Path, listener: TcpListener, _lock: Lock, runtime: Runtime)
     let hosts=runtime.nodes.iter().map(|n|n.host.clone()).collect::<BTreeSet<_>>();
     saved.retries.retain(|h,r|hosts.contains(h) && r.next<=store::now().saturating_add(21600));
     saved.cache.retain(|h,r|hosts.contains(h) && public_ip(&r.ip));
-    let shared:Shared=Arc::new((Mutex::new(State {probes:BTreeMap::new(),relays:_relays.1.clone(),runtime,saved,revision:0,force:false,fetches:0}),Condvar::new()));
+    let shared:Shared=Arc::new((Mutex::new(State {health:store::load(&dir.join("node-health.json"))?,probes:store::load(&dir.join("autoip-health.json"))?,relays:_relays.1.clone(),runtime,saved,revision:0,force:false,fetches:0}),Condvar::new()));
     let stopped=Arc::new(AtomicBool::new(false));
     let server=Arc::new(tiny_http::Server::from_listener(listener,None).map_err(|_|fail("Cannot start HTTP server"))?);
     let socket_path=dir.join("control.sock");
     if socket_path.exists() {fs::remove_file(&socket_path)?;}
     let control=UnixListener::bind(&socket_path)?;
     fs::set_permissions(&socket_path,fs::Permissions::from_mode(0o600))?;
+    let refresh=Arc::new(crate::refresh::Refresh::default());
+    let lookup={let sh=shared.clone();Arc::new(move|id:&str|{let s=sh.0.lock().unwrap();let node=s.runtime.nodes.iter().find(|n|n.uuid==id).cloned().ok_or_else(||fail("Unknown node"))?;Ok((node,s.runtime.config.clone()))})};
+    let gateway=crate::gateway::start(dir,lookup,_relays.2.clone(),shared.0.lock().unwrap().runtime.config.relay_max_connections)?;
+    let source_worker={let d=dir.to_path_buf();let st=stopped.clone();let r=refresh.clone();thread::spawn(move||{
+        let mut next=0;
+        while !st.load(Ordering::Relaxed){
+            if r.take(){
+                if let Ok(ids)=crate::sources::refreshable(&d){for id in ids{if st.load(Ordering::Relaxed){break;}let _=crate::sources::sync_requested(&d,&id);}}
+                r.finish();next=store::now()+10;
+            }else if store::now()>=next{if crate::sources::sync(&d,None,false).is_err(){eprintln!("Source synchronization failed; private details omitted");}next=store::now()+10;}
+            r.wait();
+        }
+    })};
     let probe_worker={let sh=shared.clone();let st=stopped.clone();thread::spawn(move||probe_loop(sh,st))};
     let worker={let sh=shared.clone();let st=stopped.clone();let d=dir.to_path_buf();thread::spawn(move||scheduler(d,sh,st))};
-    let http={let sh=shared.clone();let st=stopped.clone();let se=server.clone();let tok=store::token(dir)?;thread::spawn(move||http_server(se,sh,tok,st))};
+    let http={let sh=shared.clone();let st=stopped.clone();let se=server.clone();let d=dir.to_path_buf();let port=gateway.port;let r=refresh.clone();thread::spawn(move||http_server(se,sh,d,port,r,st))};
     for stream in control.incoming() {
         let mut stream=stream?;stream.set_read_timeout(Some(Duration::from_secs(2)))?;stream.set_write_timeout(Some(Duration::from_secs(2)))?;
         let mut line=String::new(); let read=BufReader::new((&stream).take(4096)).read_line(&mut line);
@@ -304,8 +347,9 @@ fn serve_owned(dir: &Path, listener: TcpListener, _lock: Lock, runtime: Runtime)
             match op {
                 Request::Status=>Ok(health(&s)),
                 Request::Stop=>{eprintln!("time={} dohsub stop requested via control socket; pid={}",store::now(),std::process::id());stopped.store(true,Ordering::Relaxed);shared.1.notify_all();Ok(json!({"stopped":true}))},
-                Request::Reload|Request::Refresh=>{
-                    let nodes:Vec<Node>=store::load(&dir.join("nodes.json"))?;
+                Request::Reload|Request::Refresh|Request::SyncSources=>{
+                    let mut nodes:Vec<Node>=store::load(&dir.join("nodes.json"))?;
+                    if matches!(op,Request::SyncSources) {let mut active=s.runtime.nodes.iter().filter(|n|n.source.is_empty()).cloned().collect::<Vec<_>>();active.extend(nodes.into_iter().filter(|n|!n.source.is_empty()));nodes=active;}
                     if nodes.iter().filter(|n|n.relay.is_some()).collect::<Vec<_>>()!=s.runtime.nodes.iter().filter(|n|n.relay.is_some()).collect::<Vec<_>>() {return Err(fail("Relay changes require a restart"));}
                     let force=matches!(op,Request::Refresh);
                     let runtime=Runtime {config:s.runtime.config.clone(),nodes};
@@ -325,7 +369,7 @@ fn serve_owned(dir: &Path, listener: TcpListener, _lock: Lock, runtime: Runtime)
         if stopped.load(Ordering::Relaxed) {break;}
     }
     stopped.store(true,Ordering::Relaxed);shared.1.notify_all();server.unblock();
-    let _=http.join();let _=worker.join();let _=probe_worker.join();let _=fs::remove_file(socket_path);
+    drop(gateway);let _=http.join();let _=worker.join();let _=probe_worker.join();let _=source_worker.join();let _=fs::remove_file(socket_path);
     eprintln!("time={} dohsub service stopped normally; pid={}",store::now(),std::process::id());
     Ok(())
 }
@@ -358,5 +402,17 @@ pub fn stop(dir: &Path)->Result<()> {
             assert_eq!(subscription_node(node,result.as_ref(),901).tag(),"Test");
         }
         assert_ne!(probe_key(node,"8.8.8.8"),probe_key(node,"1.1.1.1"));
+        let mut renamed=node.clone();for(k,v)in &mut renamed.options{if k=="tag"{*v="Renamed".into();}}assert_eq!(probe_key(node,"8.8.8.8"),probe_key(&renamed,"8.8.8.8"));
+        renamed.uuid=crate::identity::uuid().unwrap();assert_ne!(probe_key(node,"8.8.8.8"),probe_key(&renamed,"8.8.8.8"));
+    }
+}
+
+#[cfg(test)]mod sleep_tests {
+    use super::*;
+    #[test]fn expired_relay_dns_cannot_shrink_the_subscription(){
+        let nodes=(0..13).map(|i|Node{uuid:crate::identity::uuid().unwrap(),source:String::new(),upstream_id:String::new(),host:"127.0.0.1".into(),port:20000+i,options:vec![("tag".into(),format!("Relay-{i}"))],relay:Some(json!({"protocol":"papaya"}))}).collect::<Vec<_>>();
+        let relays=crate::relay::Health::default();for n in &nodes{let mut h=crate::relay::RelayHealth::default();h.dns_expires=1;relays.lock().unwrap().insert(n.port,h);}
+        let state=State{health:Default::default(),probes:Default::default(),relays,runtime:Runtime{config:Config::default(),nodes},saved:Saved::default(),revision:0,force:false,fetches:0};
+        assert_eq!(available(&state).len(),13);assert_eq!(health(&state)["published_node_count"],13);assert_eq!(health(&state)["status"],"partial");
     }
 }

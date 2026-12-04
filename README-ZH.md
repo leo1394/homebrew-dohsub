@@ -91,7 +91,7 @@ dohsub config set --clear-interface
 | `status` | 查看运行/停止状态、PID、监听地址、节点加载/发布数量及已保存配置概况；只读，不输出凭据 |
 | `list` | 查看暂存节点、运行中发布数量及重试状态，不显示密码 |
 | `refresh` | 加载暂存节点，并立即安排一轮 DNS 刷新；QX 仍需另外刷新 |
-| `remove 'Example-US'` | 按原始名称删除、备份，运行中立即加载 |
+| `remove UUID` | 按 UUID 或无歧义的原始名称删除、备份，运行中立即加载 |
 | `restore` | 与上一次修改前的节点快照交换，运行中立即加载 |
 | `restart` / `stop` | 仅管理 dohsub 后台进程 |
 | `copy-resource` | 重新复制含私有令牌的本地订阅配置行 |
@@ -99,7 +99,7 @@ dohsub config set --clear-interface
 | `upgrade [-y]` | 查询 GitHub 稳定版，确认后更新受支持的安装 |
 | `help config set` | 查看嵌套帮助，不初始化配置 |
 
-按完整 tag 更新同名节点，其他已有节点保留；不同名称即使参数相同也保留，需要用 `remove` 明确删除。同一份输入中的重复 tag 会报失败。部分导入成功会保存合法节点，并返回退出码 **1**。绿色勾表示配置被接受；“已发布”表示取得公网 IPv4，都不表示已完成代理握手测试。
+节点使用持久 UUID。重新导入优先匹配上游 ID，否则按无歧义的协议与端点匹配，同端点通过凭据区分。名称不作为身份主键，匹配成功时改名保留 UUID。其他已有节点保留，使用 `remove UUID` 明确删除。允许同名节点，完全相同的输入记录仍会报失败。部分导入成功会保存合法节点，并返回退出码 **1**。绿色勾表示配置被接受；“已发布”表示取得公网 IPv4，都不表示已完成代理握手测试。
 
 运行中导入会先保存，再询问是否立即加载。只有 `y`/`yes` 或 `-y` 会加载；空输入、EOF、非交互运行均仅保存。之后可执行 `refresh` 或 `restart`。`start --import FILE` 启动失败时，已接受的节点可能保留为暂存状态，不会误报服务启动成功。
 
@@ -121,7 +121,7 @@ flowchart LR
 
 使用阻塞 I/O，等待下一次 DNS 截止时间或控制请求；相同域名合并解析。读取订阅不触发 DNS 查询。只有到期解析时才短暂启动 `curl`，没有常驻 TLS 客户端进程。[调度与持久化说明](docs/design.md)。
 
-原生订阅支持 Shadowsocks、公网 IPv4 和 RFC 8484 GET DNS-wire DoH 接口。可选的独立转接引擎支持标准 SS2022/Papaya TCP，并与原生节点共用订阅。TLS 证书校验保持开启；工具不配置 TUN、不修改系统 DNS，也不修改 Tailscale。
+上游使用公网 IPv4 与 RFC 8484 GET DNS-wire DoH 接口。全部订阅经统一计量入口，独立引擎执行标准 SS AEAD、SS2022 和 Papaya TCP 转发。TLS 证书校验保持开启；工具不配置 TUN、不修改系统 DNS，也不修改 Tailscale。
 
 节点和 DoH 地址存放在仅当前用户可读的明文文件中，并非 Keychain 或保险库。掌握订阅地址或当前系统账号的人能读取节点密码，请勿把地址贴进日志。HTTP 拒绝外部 Host/Origin，不适合直接暴露到局域网或公网。解析失败时仅发布仍有可用地址的节点；全部不可用时返回 HTTP 503，让客户端保留旧订阅。原生节点之前解析的 IP 最多允许在 TTL 过期后继续使用 15 分钟；转接上游地址只在 TTL 内使用。
 
@@ -199,12 +199,12 @@ Linux 的接口绑定可能需要 `SO_BINDTODEVICE` 权限，失败时不会回�
 ## 显式协议与统一订阅
 
 DoH 是域名解析方式，不是节点传输协议。节点使用 `protocol` 指定协议，
-使用 `delivery` 指定订阅输出方式；QX 独立负责业务流量分流。
+`delivery` 保留导入和内部后端分类语义，所有订阅输出统一经过计量网关；QX 独立负责业务流量分流。
 
 | protocol | delivery | dohsub 的处理 | QX 收到的节点 |
 | --- | --- | --- | --- |
-| `shadowsocks` | `native` | 原有 DoH / IP 刷新 | Shadowsocks |
-| `ss2022` | `native` | 原有 DoH / IP 刷新，保持标准协议 | Shadowsocks 2022 |
+| `shadowsocks` | `native` | DoH / IP 刷新与按需 SS AEAD 转发 | 本地认证 SOCKS5 |
+| `ss2022` | `native` | DoH / IP 刷新与按需 SS2022 转发 | 本地认证 SOCKS5 |
 | `ss2022` | `relay` | 独立引擎执行标准 SS2022 TCP 握手 | 本地认证 SOCKS5 |
 | `papaya` | `relay` | 独立引擎执行 Papaya TCP 协议 | 本地认证 SOCKS5 |
 
@@ -258,13 +258,47 @@ chmod 600 nodes.json
 ```
 
 转接节点 `id` 必须在同协议的导入集合中保持唯一且稳定。重新导入时按协议与 ID
-匹配并保留已有监听端口、入口认证和订阅名称；文件未列出的节点不自动删除。
+匹配并保留 UUID、已有监听端口和入口认证，允许更新名称；文件未列出的节点不自动删除。
 所有节点共用原订阅 URL。每个 SOCKS5 入口固定一个上游，没有自动换节点或直连回退。
-原生 SS2022 仍由 QX 握手，具体客户端兼容性应单独验证。
+统一入口由本地引擎执行 SS2022 握手，客户端连接带认证的 SOCKS5 节点。
 
 转接节点备份可使用 `listener` 对象指定 `port`、`username`、`password`、`tag`，
 以便在全新状态目录恢复相同入口。该配置包含私有凭据；监听仍限定为回环地址，
 未知入口字段会被拒绝。重新导入已有节点时保留当前入口设置。
+
+## 统一转发与订阅配额
+
+所有输出（包括 AutoIP 节点）统一使用本地 SOCKS5 认证入口。每个订阅有独立 URL 和凭据，上传＋下载共用按创建日期每月恢复的配额，不限额订阅按自然月统计，支持手动追加（--quota 单位为 G）。节点 UUID 仍固定对应原上游。现有 URL 保留，但客户端必须刷新缓存；dohsub 无法撤销过去已经分发的直连上游密码。
+
+```bash
+dohsub subscription create --name laptop --quota 10
+dohsub subscription list
+dohsub subscription url SUBSCRIPTION_UUID
+dohsub subscription add-quota SUBSCRIPTION_UUID --quota 10
+```
+
+建立稳定轮询节奏后，异常间隔的有效订阅刷新会触发来源同步，并进行合并与冷却。[计量口径、转发要求、迁移限制和刷新规则](docs/subscriptions.md)。
+
+## 订阅来源与稳定身份
+
+```bash
+chmod 600 "$HOME/Downloads/subscription-url.txt"
+dohsub source add --name provider-a --url-file "$HOME/Downloads/subscription-url.txt" --interval 3600
+dohsub source sync
+dohsub source list
+# 更新订阅 URL，保留来源和节点身份：
+dohsub source set SOURCE_UUID --url-file "$HOME/Downloads/subscription-url.txt"
+dohsub source sync SOURCE_UUID
+dohsub source remove SOURCE_UUID
+```
+
+URL 文件只放一条 HTTPS 订阅地址。服务运行时自动刷新，也可在停止服务时手动同步。支持原生 SS/SS2022 链接列表、整个列表的 Base64、已有 servers JSON 数组，以及只包含无插件 `type: ss` 的 YAML `proxies` 列表。远程转接配置、混有不支持协议的订阅整批拒绝；本地 Papaya/SS2022 转接导入继续支持。
+
+来源和节点分别持有持久 UUID。不同来源允许同名；输出同名节点时使用 `香港01 · a7f2`，UUID 后四位仍冲突则延长后缀，不显示来源名称。AutoIP 与健康标记放在其后，例如 `香港01 · a7f2 · AutoIP · unreachable`。默认输出和 `?format=yaml` 命名一致。`list` 显示完整 UUID，同名删除必须指定 UUID。
+
+刷新只替换对应来源的节点快照。下载、解析或校验失败保留旧节点，并退避重试；来源失败不会直接把全部节点标为不可达。原生节点接入现有 AutoIP 实测，结果按 UUID 与连接参数持久化，15 分钟失效；不支持的探测选项报告 unknown。订阅下载成功不代表节点网络可用。自动同步不会加载尚未确认的本地节点修改。
+
+上游 ID 或无歧义端点保持不变时，重排、重启、改名、凭据更新均保留 UUID。没有上游 ID 时，端点变化或共享端点无法明确对应可能产生新 UUID。保留私有状态目录才能保留身份；删除后重建来源会产生新身份。旧节点自动迁移一次，备份为 `nodes.before-uuid.json`。[来源生命周期与限制](docs/sources.md)。
 
 ## Papaya 协议处理流程
 
@@ -326,9 +360,9 @@ DoH 临时传输失败在 10 秒总预算内重试，DNS 在 TTL 到期前刷新
 
 `/sub/<token>/nodes.conf` 保持现有 Quantumult X 输出；增加 `?format=yaml`
 可取得兼容 Mihomo provider 的 YAML `proxies:` 列表。两种输出使用相同的可用节点
-和 DNS 缓存。原生节点输出为 `ss`，中继节点输出为本机 `socks5`，中继禁用 UDP。
-YAML 使用 JSON 流式映射保证字符串安全转义；显式转换 SS 加密与密码、TCP Fast Open、
-UDP 和 HTTP/TLS 简单混淆。遇到无法转换的选项或重复输出名称返回 HTTP 422，
+和 DNS 缓存。所有节点输出为带独立订阅认证的本机 `socks5`，禁用 UDP。
+YAML 使用 JSON 流式映射保证字符串安全转义，不输出上游凭据。
+不支持转发的配置保留在本地，但不发布直连替代节点。遇到无法转换的选项或重复输出名称返回 HTTP 422，
 不静默改变节点含义。未知、空值或重复查询参数返回 HTTP 400；无可用节点时均返回
 HTTP 503。中继客户端须与 dohsub 同机运行。输出包含节点凭据，请保密订阅令牌。
 

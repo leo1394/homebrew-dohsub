@@ -24,7 +24,7 @@ type dnsCache struct {
  report func(dnsStatus)
 }
 type dnsStatus struct {Event string `json:"event"`;Expires int64 `json:"dns_expires"`;State string `json:"dns_state"`;RetryAt int64 `json:"retry_at"`;Revision uint64 `json:"dns_revision"`}
-func newDNSCache(lookup func(config)([]string,time.Duration,error))*dnsCache{return &dnsCache{lookup:lookup,now:time.Now}}
+func newDNSCache(lookup func(config)([]string,time.Duration,error))*dnsCache{return &dnsCache{lookup:lookup,now:func()time.Time{return time.Now().Round(0)}}}
 var upstreamCache=newDNSCache(lookupUpstream)
 func validPublicV4(value string) bool {
  ip:=net.ParseIP(value);if ip==nil || ip.To4()==nil{return false}
@@ -82,7 +82,7 @@ func(c *dnsCache)run(cfg config,stop <-chan struct{}){
  for{
   select{case <-stop:return;case <-timer.C:}
   c.refresh(cfg)
-  c.Lock();delay:=c.refreshAt.Sub(c.now());c.Unlock();if delay<100*time.Millisecond{delay=100*time.Millisecond};timer.Reset(delay)
+  c.Lock();delay:=c.refreshAt.Sub(c.now());c.Unlock();if delay<100*time.Millisecond{delay=100*time.Millisecond};if delay>time.Second{delay=time.Second};timer.Reset(delay)
  }
 }
 func resolveUpstream(cfg config)([]string,error){return upstreamCache.resolve(cfg)}

@@ -1,3 +1,9 @@
+mod node_health;
+mod accounts;
+mod gateway;
+mod refresh;
+mod identity;
+mod sources;
 mod relay;
 mod dns;
 mod nodes;
@@ -11,7 +17,7 @@ use store::{Config, Lock};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 fn fail(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> { Box::new(io::Error::other(message.into())) }
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const RELEASE_DATE: &str = "2026-11-26";
+const RELEASE_DATE: &str = "2026-12-04";
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 fn version_text() -> String { format!("dohsub version {} ({})\n{}\n",VERSION,RELEASE_DATE,REPOSITORY) }
 
@@ -34,6 +40,8 @@ struct Connection {
 }
 #[derive(Subcommand)]
 enum Action {
+    #[command(about="Manage authenticated subscriptions and cumulative traffic quotas")] Subscription {#[command(subcommand)] action:accounts::Action},
+    #[command(about="Manage remote SS subscription sources and synchronization")] Source { #[command(subcommand)] action:sources::Action },
     #[command(about="Run in the foreground for launchd/systemd supervision; uses the exact saved port")] Run,
     #[command(about="Show the bundled relay engine license")] RelayLicense,
     #[command(name="__relay-resolve", hide=true)] RelayResolve { #[arg(long)] host: String, #[arg(long)] interface: String },
@@ -41,7 +49,7 @@ enum Action {
     Config { #[arg(long)] list: bool, #[command(subcommand)] action: Option<ConfigAction> },
     #[command(about="Validate DoH, reserve a loopback port and start the background subscription service", after_help="Examples:\n  dohsub start\n  dohsub start --doh https://dns.example.com/dns-query --port 55356 --import nodes.json\n\nRequires curl and a reachable HTTPS DNS-wire endpoint. A valid negative DNS reply proves reachability. Optional import is saved before startup; failed startup leaves those nodes staged. Prints a private subscription URL. Does not enable login startup.")]
     Start { #[command(flatten)] connection: Connection, #[arg(long, value_hint=ValueHint::FilePath, help="Import a private node file before starting")] import: Option<PathBuf> },
-    #[command(about="Stage nodes from a private QX text, ss:// or servers JSON file", after_help="Examples:\n  dohsub import --file ~/Downloads/nodes.txt\n  dohsub import --file ~/Downloads/servers.json -y\n\nFile must be owned by you and mode 600. Same tags update existing nodes; other nodes remain. Partial success saves accepted items and exits 1. In a running service, only y/yes or -y loads changes; EOF/non-interactive input leaves them staged. Acceptance validates configuration, not proxy connectivity.")]
+    #[command(about="Stage nodes from a private QX text, ss:// or servers JSON file", after_help="Examples:\n  dohsub import --file ~/Downloads/nodes.txt\n  dohsub import --file ~/Downloads/servers.json -y\n\nFile must be owned by you and mode 600. Stable identities update existing nodes; duplicate names are allowed and disambiguated in subscriptions. Partial success saves accepted items and exits 1. In a running service, only y/yes or -y loads changes; EOF/non-interactive input leaves them staged. Acceptance validates configuration, not proxy connectivity.")]
     Import { #[arg(long, value_hint=ValueHint::FilePath)] file: PathBuf, #[arg(long, value_hint=ValueHint::Other, help="Replace the host; requires exactly one input node")] domain: Option<String>, #[arg(short, long, help="Load staged nodes immediately if running")] yes: bool },
     #[command(about="Import node configuration from the local clipboard", after_help="Example:\n  dohsub add --domain relay.example.com -y\n\nRequires pbpaste/pbcopy on macOS; wl-paste/wl-copy or xclip on Linux. Accepts full QX nodes, ss:// links or servers JSON, not just a hostname. Clears the clipboard only after all items are accepted. Same staging/confirmation behavior as import.")]
     Add { #[arg(long, value_hint=ValueHint::Other)] domain: Option<String>, #[arg(short, long)] yes: bool },
@@ -55,7 +63,7 @@ enum Action {
     List,
     #[command(about="Load staged nodes and queue one immediate DNS refresh, bypassing backoff once", after_help="Example: dohsub refresh\nRequires a running daemon. Returns after queuing; use list to inspect results. Does not force QX to fetch its subscription.")]
     Refresh,
-    #[command(about="Remove one node by exact tag, with a one-level backup; reload if running", after_help="Example: dohsub remove 'Example-US'\nUse the original tag without the generated · AutoIP suffix. restore can undo the latest node modification.")]
+    #[command(about="Remove one node by UUID or unambiguous exact tag; reload if running", after_help="Example: dohsub remove 'Example-US'\nUse UUID from list when names collide; otherwise use the original tag without generated suffixes. restore can undo the latest node modification.")]
     Remove { #[arg(value_hint=ValueHint::Other)] name: String },
     #[command(about="Copy the private QX server_remote subscription line to the clipboard", after_help="Example: dohsub copy-resource\nRequires a running service. Paste into QX [server_remote], save and manually refresh. The URL contains an access token; keep it private.")]
     CopyResource,
@@ -84,6 +92,7 @@ fn load_nodes(dir: &Path) -> Result<Vec<nodes::Node>> {store::load(&dir.join("no
 fn change_nodes(dir: &Path, nodes: &[nodes::Node]) -> Result<()> {
     let old=load_nodes(dir)?;
     store::save(&dir.join("nodes.previous.json"),&old)?;
+    let mut nodes=nodes.to_vec();identity::ensure(&mut nodes)?;
     store::save(&dir.join("nodes.json"),&nodes)
 }
 fn confirm(prompt: &str) -> Result<bool> {
@@ -110,9 +119,10 @@ fn import_text(dir: &Path, text: &str, domain: Option<&str>, yes: bool, clear_cl
     let old=load_nodes(dir)?;
     let merged=nodes::merge(&old,&report.nodes);
     if !report.nodes.is_empty() {change_nodes(dir,&merged)?;}
+    drop(_guard);
     let color=io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     for (label,ok,detail) in &report.rows {
-        let action=if *ok && detail=="accepted" {if old.iter().any(|n|n.tag()==label){"updated"}else{"added"}} else {detail};
+        let action=if *ok && detail=="accepted" {if merged.iter().any(|n|n.tag()==label && old.iter().any(|v|!n.uuid.is_empty() && v.uuid==n.uuid)){"updated"}else{"added"}} else {detail};
         if color {println!("\x1b[{}m{}\x1b[0m {}: {}",if *ok{32}else{31},if *ok{"✓"}else{"✗"},label,action);} else {println!("{} {}: {}",if *ok{"✓"}else{"✗"},label,action);}
     }
     println!("Accepted {} node(s), failed {}; {} staged in total.",report.nodes.len(),report.failures,merged.len());
@@ -187,8 +197,10 @@ fn run() -> Result<()> {
         },
         _=>()
     }
-    let dir=store::home()?;store::init(&dir)?;
+    let dir=store::home()?;store::init(&dir)?;identity::migrate(&dir)?;
     match action {
+        Action::Source{action}=>sources::run(&dir,action)?,
+        Action::Subscription{action}=>accounts::run(&dir,action)?,
         Action::Config{list,action}=>match action {
             Some(ConfigAction::Set{connection,clear_interface})=>{let _guard=Lock::acquire(&dir.join("config.lock"),true)?;let mut c=apply(store::load(&dir.join("config.json"))?,connection)?;if clear_interface{c.interface=None;}store::save(&dir.join("config.json"),&c)?;println!("Configuration saved. Run start or restart to apply.");},
             None if list=>{let mut c:Config=store::load(&dir.join("config.json"))?;if let Some(s)=&c.doh {let mut u=url::Url::parse(s)?;if u.query().is_some(){u.set_query(Some("REDACTED"));}c.doh=Some(u.to_string());}println!("{}",serde_json::to_string_pretty(&c)?);},
@@ -206,9 +218,9 @@ fn run() -> Result<()> {
         Action::Add{domain,yes}=>{let text=clipboard(None)?;import_text(&dir,&text,domain.as_deref(),yes,true)?;},
         Action::Restart=>{let _config_guard=Lock::acquire(&dir.join("config.lock"),true)?;let c:Config=store::load(&dir.join("config.json"))?;let nodes=load_nodes(&dir)?;dns::preflight(&c,nodes.iter().find(|n|n.relay.is_none() && !nodes::public_ip(&n.host)).map(|n|n.host.as_str()).unwrap_or("example.com"))?;if service::running(&dir){service::stop(&dir)?;}started(&dir,c,false)?;},
         Action::Stop=>{if service::running(&dir){service::stop(&dir)?;println!("dohsub stopped.");}else{println!("dohsub is already stopped.");}},
-        Action::List=>{let nodes=load_nodes(&dir)?;let active=service::request(&dir,service::Request::Status).ok();for n in &nodes {let published=active.as_ref().and_then(|s|s["nodes"].as_array()).is_some_and(|ns|ns.iter().any(|v|v["tag"]==n.tag() && v["published"]==true));println!("{}\t{}:{}\t{}",n.tag(),n.host,n.port,if published{"published (active tag)"}else{"staged / unresolved"});}println!("{} staged node(s). Service: {}",nodes.len(),active.as_ref().and_then(|v|v["status"].as_str()).unwrap_or("stopped"));if let Some(value)=active {println!("Active: {} nodes; {} published. DNS retries: {}",value["node_count"],value["published_node_count"],value["dns_retries"]);}},
+        Action::List=>{let nodes=load_nodes(&dir)?;let active=service::request(&dir,service::Request::Status).ok();for n in &nodes {let published=active.as_ref().and_then(|s|s["nodes"].as_array()).is_some_and(|ns|ns.iter().any(|v|v["uuid"]==n.uuid && v["published"]==true));println!("{}\t{}\t{}:{}\t{}",n.uuid,n.tag(),n.host,n.port,if published{"published (active tag)"}else{"staged / unresolved"});}println!("{} staged node(s). Service: {}",nodes.len(),active.as_ref().and_then(|v|v["status"].as_str()).unwrap_or("stopped"));if let Some(value)=active {println!("Active: {} nodes; {} published. DNS retries: {}",value["node_count"],value["published_node_count"],value["dns_retries"]);}},
         Action::Refresh=>{let v=service::request(&dir,service::Request::Refresh)?;println!("Loaded {} node(s); one DNS refresh queued. Use list to inspect results, then refresh QX.",v["loaded_nodes"]);},
-        Action::Remove{name}=>{let _guard=Lock::acquire(&dir.join("nodes.lock"),true)?;let old=load_nodes(&dir)?;let new=old.iter().filter(|n|n.tag()!=name).cloned().collect::<Vec<_>>();if old.len()==new.len(){return Err(fail("No node with that exact tag; use dohsub list"));}change_nodes(&dir,&new)?;if service::running(&dir){service::request(&dir,service::Request::Reload)?;}println!("Removed node. Use restore to undo.");},
+        Action::Remove{name}=>{let _guard=Lock::acquire(&dir.join("nodes.lock"),true)?;let old=load_nodes(&dir)?;let selected=old.iter().filter(|n|n.uuid==name || n.tag()==name).collect::<Vec<_>>();if selected.len()>1{return Err(fail("Ambiguous name; use the node UUID from list"));}let new=old.iter().filter(|n|n.uuid!=name && n.tag()!=name).cloned().collect::<Vec<_>>();if old.len()==new.len(){return Err(fail("No node with that exact tag; use dohsub list"));}change_nodes(&dir,&new)?;if service::running(&dir){service::request(&dir,service::Request::Reload)?;}println!("Removed node. Use restore to undo.");},
         Action::Restore=>{let _guard=Lock::acquire(&dir.join("nodes.lock"),true)?;let path=dir.join("nodes.previous.json");if !path.exists(){return Err(fail("No previous node snapshot"));}let previous:Vec<nodes::Node>=store::load(&path)?;change_nodes(&dir,&previous)?;if service::running(&dir){service::request(&dir,service::Request::Reload)?;}println!("Restored {} node(s).",previous.len());},
         Action::CopyResource=>{let active=service::request(&dir,service::Request::Status)?;let port=active["port"].as_u64().ok_or_else(||fail("Invalid service port"))?;let text=format!("http://127.0.0.1:{}/sub/{}/nodes.conf, tag=dohsub, update-interval=60, opt-parser=false, enabled=true",port,store::token(&dir)?);clipboard(Some(&text))?;println!("Private QX subscription line copied. Paste into [server_remote] and refresh.");},
         Action::Run=>service::foreground(&dir)?,

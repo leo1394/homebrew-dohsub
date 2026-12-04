@@ -135,3 +135,44 @@ AutoIP 按已发布 IP 和原鉴权每 5 分钟串行实测一次，绑定配置
 
 Unavailable name example: `Relay-US1 · AutoIP · unreachable`. The marker follows AutoIP; healthy node names retain their existing format.
 不可用名称示例：`Relay-US1 · AutoIP · unreachable`；恢复后沿用原有正常名称格式。
+
+## Sleep recovery and stable publication / 休眠恢复与稳定发布
+
+With the unified gateway, supported configured nodes stay in subscriptions even
+when DNS expires. No expired IP is supplied to the forwarding engine: its strict
+DNS validation remains in place. Removal is reserved for configuration/source
+changes or unsupported transports.
+
+Node health is persisted in `node-health.json`. A missing, stale or inconclusive
+probe enters `recovering` with a fixed 120-second deadline. Repeated unknown
+results do not extend it. Once overdue, both text and YAML output append
+` · unreachable`; native names retain ` · AutoIP` before this marker. A confirmed
+failure is marked immediately. Only a fresh successful probe clears failure.
+The `/health` nodes expose the same state; published count is not reachable count.
+
+The probe loop uses physical-interface DoH preflight to gate probes and rechecks
+DoH after a failed probe to distinguish environment outages. Standard SS, SS2022
+and Papaya are probed with HTTPS against two independent destinations. Probes are
+serialized and bounded, without charging subscription quotas. Environment checks
+are cached for at most 30 seconds. No per-node network probes run when preflight
+fails; the recovery deadline still applies instead of indefinitely claiming health.
+
+Execution gaps between polling ticks trigger DNS revalidation and discard stale
+successful probe evidence. A long interrupted probe becomes inconclusive.
+This is a cross-platform polling fallback, not native macOS sleep-notification
+integration; it cannot prove that a gap was caused by sleep. Rust scheduler waits
+are bounded to five seconds. Go DNS deadlines exclude the suspend-sensitive
+monotonic component, and its timer checks the wall-clock schedule every second.
+Existing transport recovery backoff is unchanged.
+
+配置中的受支持节点不会因 DNS 过期从订阅消失。无法确认时给予固定 120 秒恢复
+验证窗口，重复失败不续期；超期保守标记不可达，实测成功才清除。物理网络的
+DoH 验证失败时暂停节点主动探测，避免把本机断网直接当成节点故障。
+
+Each authenticated subscription GET logs time, response code, configured/returned
+counts, snapshot revision and UUID/health entries in
+`subscription-diagnostics.jsonl`, rotating at 4 MiB with one previous file. Tokens,
+URLs and credentials are omitted. These size-bounded logs do not guarantee a fixed
+number of retention days. `python3 tests/sleep_health.py` reproduces thirteen nodes
+with only two available addresses and checks that eleven overdue nodes are marked,
+not silently removed. Physical lid-close acceptance remains a separate manual test.

@@ -71,3 +71,9 @@ func TestScheduledRefreshReusesForegroundAnswer(t *testing.T){
  if _,err:=cache.refresh(config{});err!=nil{t.Fatal(err)}
  if calls!=1{t.Fatal("scheduled refresh repeated a just-completed foreground lookup")}
 }
+
+func TestDNSClockHasNoSuspendingMonotonicComponent(t *testing.T) {
+ c:=newDNSCache(nil)
+ now:=c.now()
+ if now!=now.Round(0){t.Fatal("DNS deadlines must use wall time across sleep")}
+}

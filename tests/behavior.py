@@ -171,16 +171,16 @@ def main():
             token=(tmp/'state/token').read_text();path=f'/sub/{token}/nodes.conf'
             before=(tmp/'dns.log').read_bytes()
             current=run('status').stdout
-            check(b'Service: running' in current and b'Health: ready' in current and f'PID: {active["pid"]}'.encode() in current and f'Listening: http://127.0.0.1:{actual}'.encode() in current)
+            check(b'Service: running' in current and b'Health: partial' in current and f'PID: {active["pid"]}'.encode() in current and f'Listening: http://127.0.0.1:{actual}'.encode() in current)
             check(b'Active nodes: 1' in current and b'Published nodes: 1' in current and b'Saved DoH: configured' in current)
             check(token.encode() not in current and b'fixture-only' not in current and b'https://dns.example' not in current and b'private=test' not in current)
             check((tmp/'dns.log').read_bytes()==before)
             code,body=http_get(actual,path)
-            check(code==200 and (PUBLIC_TEST_IPV4+':8443').encode() in body and b'fixture-only' in body)
+            check(code==200 and b'socks5=127.0.0.1:' in body and b'fixture-only' not in body)
             ycode,ybody=http_get(actual,path+'?format=yaml')
             check(ycode==200 and ybody.startswith(b'proxies:\n'))
             ynode=json.loads(ybody.decode().splitlines()[1].strip()[2:])
-            check(ynode['type']=='ss' and ynode['server']==PUBLIC_TEST_IPV4 and ynode['password']=='fixture-only')
+            check(ynode['type']=='socks5' and ynode['server']=='127.0.0.1' and ynode['password']!='fixture-only')
             for query in ['format=qx','format=mihomo','format=key-value','format=','format=json','format=yaml&format=yaml','foo=yaml']:
                 check(http_get(actual,path+'?'+query)[0]==400)
             check(http_get(actual,'/sub/wrong/nodes.conf?format=yaml')[0]==404)
@@ -198,15 +198,15 @@ def main():
             retry_started=time.monotonic()
             run('refresh');wait_for(lambda:status()['node_count']==2 and 'missing.example.com' in status()['dns_retries'])
             current=run('status').stdout
-            check(b'Health: partial' in current and b'Active nodes: 2' in current and b'Published nodes: 1' in current and b'DNS retry hosts: 1' in current)
+            check(b'Health: partial' in current and b'Active nodes: 2' in current and b'Published nodes: 2' in current and b'DNS retry hosts: 1' in current)
             calls=(tmp/'dns.log').read_text().splitlines().count('missing.example.com')
             remaining=status()['dns_retries']['missing.example.com']['retry_in_seconds']
             check(max(0,720-int(time.monotonic()-retry_started)-1)<=remaining<=900)
             http_get(actual,path);time.sleep(.1)
             check((tmp/'dns.log').read_text().splitlines().count('missing.example.com')==calls)
             run('refresh');wait_for(lambda:(tmp/'dns.log').read_text().splitlines().count('missing.example.com')>calls)
-            check(status()['node_count']==2 and status()['published_node_count']==1)
-            write(nodefile,line.replace('US1','SG1'))
+            check(status()['node_count']==2 and status()['published_node_count']==2)
+            write(nodefile,line.replace('US1','SG1').replace('one.example.com','sg1.example.com'))
             rc,_,prompted=interactive(['import','--file',str(nodefile)],b'n\n')
             check(rc==0 and prompted and status()['node_count']==2)
             rc,_,prompted=interactive(['import','--file',str(nodefile)],b'yes\n')
@@ -214,12 +214,12 @@ def main():
             run('remove','SG1');check(status()['node_count']==2)
             run('restore');check(status()['node_count']==3)
             run('copy-resource');check(token in clip.read_text() and 'tag=dohsub' in clip.read_text())
-            write(clip,line.replace('US1','JP1'))
+            write(clip,line.replace('US1','JP1').replace('one.example.com','jp1.example.com'))
             run('add','-y');check(status()['node_count']==4 and clip.read_text()=='')
             # Failed persistence must not change the active snapshot.
             runtime=tmp/'state/runtime.json';saved_runtime=tmp/'runtime.saved'
             runtime.rename(saved_runtime);runtime.symlink_to(tmp/'blocked-write')
-            write(nodefile,line.replace('US1','FAIL1'))
+            write(nodefile,line.replace('US1','FAIL1').replace('one.example.com','fail1.example.com'))
             run('import','--file',nodefile,'-y',code=1)
             check(status()['node_count']==4)
             runtime.unlink();saved_runtime.rename(runtime)

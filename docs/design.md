@@ -58,7 +58,7 @@ dohsub import --file "$HOME/Downloads/servers.json" -y
 
 `hostname`, `encryption`, `password` and a valid `server_port` (fallback `port`) are required. If both port fields exist, they must agree. `alias` becomes the tag, falling back to hostname:port. Disabled items (`enable: 0/false`) are reported and skipped. Missing enable is allowed. Provider-specific metadata such as category is ignored; it does not determine protocol or override required Shadowsocks fields. Default QX options: `fast-open=false, udp-relay=false`.
 
-Imports are merge/upsert operations by exact tag, not complete replacement. A tag found multiple times in one input is rejected after the first. Every import/remove/restore with accepted nodes saves a one-level previous snapshot. Passwords and raw malformed lines are not printed. Each rejected item uses its item number and a safe reason. Use `chmod 600 FILE` before import; symlinks and files not owned by the current user are refused.
+Imports reconcile stable identities, not complete replacement. Names may repeat; exact duplicate records in one input are rejected. Upstream IDs take priority, with unambiguous endpoint/credential matching as fallback. Every import/remove/restore with accepted nodes saves a one-level previous snapshot. Passwords and raw malformed lines are not printed. Each rejected item uses its item number and a safe reason. Use `chmod 600 FILE` before import; symlinks and files not owned by the current user are refused.
 
 ## DoH protocol and SS identity
 
@@ -110,3 +110,7 @@ A running service owns its active snapshot. Import without confirmation changes 
 ## Verification scope
 
 No live subscription or real provider credentials are used in tests. Unit and isolated behavioral tests exercise DNS parsing, duplicate imports, staging/confirmation, retry persistence, process lifetime, HTTP controls, port collision, installer failure preservation and mocked release upgrade. Current platform evidence is macOS arm64 only; full Homebrew installation, Linux, remote release downloads, and real QX import remain unverified until explicitly tested. See `docs/releasing.md` before publishing.
+
+## Source identities / 来源身份
+
+Local imports reconcile persistent UUIDs, not display names. Duplicate names are allowed; only subscription rendering adds UUID suffixes. Remote sources replace their own snapshot only. See [source lifecycle](sources.md).

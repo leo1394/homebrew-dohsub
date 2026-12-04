@@ -29,9 +29,9 @@ with tempfile.TemporaryDirectory(prefix='dohsub-relay-accept-') as t:
    text=urllib.request.urlopen('http://127.0.0.1:'+str(port)+'/sub/'+token+'/nodes.conf',timeout=5).read().decode()
    if 'socks5=127.0.0.1:' in text or time.monotonic()>=deadline:break
    time.sleep(.1)
-  assert 'shadowsocks=8.8.8.8:443' in text and 'socks5=127.0.0.1:' in text
-  relay=saved[1];options=dict(relay['options'])
-  args=['curl','--silent','--show-error','--max-time','20','--proxy','socks5h://127.0.0.1:'+str(relay['port']),'--proxy-user',options['username']+':'+options['password'],'--output','/dev/null','--write-out','%{http_code}','https://example.com/']
+  assert text.count('socks5=127.0.0.1:')==2 and 'fixture-only' not in text
+  relay=saved[1];line=next(line for line in text.splitlines() if relay['uuid'] in line);parts=line.split(', ');port=int(parts[0].rsplit(':',1)[1]);options=dict(part.split('=',1) for part in parts[1:])
+  args=['curl','--silent','--show-error','--max-time','20','--proxy','socks5h://127.0.0.1:'+str(port),'--proxy-user',options['username']+':'+options['password'],'--output','/dev/null','--write-out','%{http_code}','https://example.com/']
   r=subprocess.run(args,capture_output=True,text=True);assert r.returncode==0 and r.stdout=='200',('HTTPS failed',r.returncode)
   bad=args.copy();bad[bad.index('--proxy-user')+1]='wrong:wrong';r=subprocess.run(bad,capture_output=True);assert r.returncode!=0
   run('refresh');assert json.loads((state/'nodes.json').read_text())[0]==before
@@ -40,6 +40,6 @@ with tempfile.TemporaryDirectory(prefix='dohsub-relay-accept-') as t:
   if started:run('stop')
  if started:
   try:
-   with socket.create_connection(('127.0.0.1',relay['port']),timeout=.2):raise AssertionError('relay still listening')
+   with socket.create_connection(('127.0.0.1',port),timeout=.2):raise AssertionError('relay still listening')
   except OSError:pass
   print('PASS: daemon stop also stops relay listener')
