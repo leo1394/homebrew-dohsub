@@ -312,6 +312,15 @@ pub unsafe fn serve(dir: &Path, fd: RawFd, lockfd: RawFd) -> Result<()> {
 }
 fn serve_owned(dir: &Path, listener: TcpListener, _lock: Lock, runtime: Runtime) -> Result<()> {
     eprintln!("time={} dohsub service starting; pid={}",store::now(),std::process::id());
+    // Budget for both directions of a gateway session, cloned sockets and relay pipes.
+    let target=(runtime.config.relay_max_connections.min(4096)*8+runtime.nodes.len()*4+128) as libc::rlim_t;
+    unsafe {
+        let mut limits=std::mem::zeroed::<libc::rlimit>();
+        if libc::getrlimit(libc::RLIMIT_NOFILE,&mut limits)==0 && limits.rlim_cur<target{
+            limits.rlim_cur=target.min(limits.rlim_max);
+            if libc::setrlimit(libc::RLIMIT_NOFILE,&limits)!=0{eprintln!("Could not raise daemon file descriptor soft limit: {}",std::io::Error::last_os_error());}
+        }
+    }
     let _relays=crate::relay::Engines::start(&runtime.nodes,&runtime.config)?;
     let mut saved:Saved=store::load(&dir.join("dns-cache.json"))?;
     if saved.doh!=runtime.config.doh {saved=Saved {doh:runtime.config.doh.clone(),..Default::default()};}
@@ -341,8 +350,8 @@ fn serve_owned(dir: &Path, listener: TcpListener, _lock: Lock, runtime: Runtime)
     let probe_worker={let sh=shared.clone();let st=stopped.clone();thread::spawn(move||probe_loop(sh,st))};
     let worker={let sh=shared.clone();let st=stopped.clone();let d=dir.to_path_buf();thread::spawn(move||scheduler(d,sh,st))};
     let http={let sh=shared.clone();let st=stopped.clone();let se=server.clone();let d=dir.to_path_buf();let port=gateway.port;let r=refresh.clone();thread::spawn(move||http_server(se,sh,d,port,r,st))};
-    for stream in control.incoming() {
-        let mut stream=stream?;stream.set_read_timeout(Some(Duration::from_secs(2)))?;stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    loop {
+        let (mut stream,_)=crate::gateway::accept_retry(||control.accept(),&stopped,"control")?;stream.set_read_timeout(Some(Duration::from_secs(2)))?;stream.set_write_timeout(Some(Duration::from_secs(2)))?;
         let mut line=String::new(); let read=BufReader::new((&stream).take(4096)).read_line(&mut line);
         let result=(||->Result<Value>{
             read?;
