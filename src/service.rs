@@ -43,8 +43,7 @@ pub fn start(dir: &Path, mut config: Config, explicit: bool) -> Result<u16> {
     if let Some(port)=supervised_start(dir,&config)? {return Ok(port);}
     let lock=Lock::acquire(&dir.join("daemon.lock"),false)?;
     let nodes:Vec<Node>=store::load(&dir.join("nodes.json"))?;
-    let host=nodes.iter().find(|n| n.relay.is_none() && !public_ip(&n.host)).map(|n|n.host.as_str()).unwrap_or("example.com");
-    dns::preflight(&config,host)?;
+    dns::startup_preflight(dir,&config,&nodes)?;
     let listener=choose_listener(config.port,explicit)?;
     config.port=listener.local_addr()?.port();
     let runtime=Runtime {config:config.clone(),nodes};
@@ -107,7 +106,7 @@ fn supervised_start(dir: &Path, config: &Config) -> Result<Option<u16>> {
         let target=format!("gui/{}/{}",unsafe {libc::geteuid()},manager.label);
         if !Command::new("/bin/launchctl").args(["print",&target]).stdout(Stdio::null()).stderr(Stdio::null()).status()?.success() {return Err(fail("Configured launchd job is not loaded; bootstrap it before starting"));}
         let nodes:Vec<Node>=store::load(&dir.join("nodes.json"))?;
-        dns::preflight(config,nodes.iter().find(|n|n.relay.is_none() && !public_ip(&n.host)).map(|n|n.host.as_str()).unwrap_or("example.com"))?;
+        dns::startup_preflight(dir,config,&nodes)?;
         store::save(&dir.join("config.json"),config)?;
         // stop() releases the lock just before process exit; allow launchd to reap it.
         let deadline=Instant::now()+Duration::from_secs(20);
@@ -201,16 +200,16 @@ fn probe_key(node:&Node,ip:&str)->String {
     format!("{:x}",Sha256::digest(serde_json::to_vec(&(&node.uuid,&node.host,node.port,node.options.iter().filter(|(k,_)|k!="tag").collect::<Vec<_>>(),&node.relay,ip)).unwrap()))
 }
 fn probe_loop(shared:Shared,stopped:Arc<AtomicBool>) {
-    let mut last=store::now();let mut environment_ok=false;let mut environment_next=0;
-    while !stopped.load(Ordering::Relaxed) {
-        let config={let mut s=shared.0.lock().unwrap();let now=store::now();if now.saturating_sub(last)>30{ s.probes.retain(|_,(v,_)|v=="unreachable");environment_next=0;s.force=true;shared.1.notify_all();eprintln!("time={now} recovery: execution gap detected; DNS and health revalidation queued");}
-            let observations=available(&s).into_iter().map(|(n,ip)|{let fresh=if n.relay.is_some(){s.relays.lock().unwrap().get(&n.port).is_some_and(|r|r.dns_expires>now)}else{public_ip(&n.host) || s.saved.cache.get(&n.host).is_some_and(|r|r.expires>now)};let result=s.probes.get(&probe_key(n,&ip)).filter(|(_,t)|now.saturating_sub(*t)<300).map(|(v,_)|v.as_str()).unwrap_or("unknown");(n.uuid.clone(),if fresh{result.to_string()}else{"unknown".into()})}).collect::<Vec<_>>();
+    let mut last=store::now();
+    'cycle: while !stopped.load(Ordering::Relaxed) {
+        let config={let mut s=shared.0.lock().unwrap();let now=store::now();if now.saturating_sub(last)>30{ s.probes.clear();s.force=true;shared.1.notify_all();eprintln!("time={now} recovery: execution gap detected; DNS and health revalidation queued");}
+            let observations=available(&s).into_iter().map(|(n,ip)|{let fresh=n.relay.is_some() || public_ip(&ip);let result=s.probes.get(&probe_key(n,&ip)).filter(|(_,t)|now.saturating_sub(*t)<300).map(|(v,_)|v.as_str()).unwrap_or("unknown");(n.uuid.clone(),if fresh{result.to_string()}else{"unknown".into()})}).collect::<Vec<_>>();
             for(id,result)in observations{s.health.entry(id).or_default().observe(&result,now);}let ids=s.runtime.nodes.iter().map(|n|n.uuid.clone()).collect::<BTreeSet<_>>();s.health.retain(|id,_|ids.contains(id));
             if let Ok(dir)=store::home(){let _=store::save(&dir.join("node-health.json"),&s.health);}s.runtime.config.clone()};
-        if store::now()>=environment_next{environment_ok=config.interface.is_some() && dns::preflight(&config,"example.com").is_ok();environment_next=store::now()+30;if !environment_ok{let mut s=shared.0.lock().unwrap();s.probes.retain(|_,(v,_)|v=="unreachable");for h in s.health.values_mut(){h.observe("unknown",store::now());}}}
+        last=store::now();
         let jobs={let mut s=shared.0.lock().unwrap();
             let now=store::now();s.probes.retain(|_,(_,t)|now.saturating_sub(*t)<900);
-            available(&s).into_iter().filter(|(n,ip)|!ip.is_empty() && (n.relay.is_some() || public_ip(&n.host) || s.saved.cache.get(&n.host).is_some_and(|r|r.expires>now))).filter_map(|(n,ip)|{
+            available(&s).into_iter().filter(|(n,ip)|!ip.is_empty() && (n.relay.is_some() || public_ip(&n.host) || public_ip(ip))).filter_map(|(n,ip)|{
                 let key=probe_key(n,&ip);
                 if s.probes.get(&key).is_some_and(|(v,t)|now.saturating_sub(*t)<if v=="unknown"{15}else{300}) {return None;}
                 Some((key,n.clone(),ip,s.runtime.config.interface.clone()))
@@ -218,15 +217,19 @@ fn probe_loop(shared:Shared,stopped:Arc<AtomicBool>) {
         for (key,node,ip,interface) in jobs {
             if stopped.load(Ordering::Relaxed) {return;}
             let option=|name:&str|node.options.iter().find(|(k,_)|k==name).map(|(_,v)|v.clone()).unwrap_or_default();
-            let probe_started=store::now();
+            if store::now().saturating_sub(last)>30{continue 'cycle;}
+            last=store::now();
             let mut result=(||->Result<String>{
-                if !environment_ok || store::now()>=environment_next || interface.is_none() || node.options.iter().any(|(k,_)|k=="obfs" || k=="obfs-host") {return Ok("unknown".into());}
+                if interface.is_none() || node.options.iter().any(|(k,_)|k=="obfs" || k=="obfs-host") {return Ok("unknown".into());}
                 let mut child=Command::new(crate::relay::executable()?).arg("--probe").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()?;
                 let input=json!({"IP":ip,"Port":node.port,"Interface":interface,"Method":option("method"),"Password":option("password"),"Node":node.relay,"Resolver":std::env::current_exe()?});
                 let sent=child.stdin.take().unwrap().write_all(input.to_string().as_bytes());
                 if sent.is_err() {let _=child.kill();let _=child.wait();return Ok("unknown".into());}
                 let deadline=Instant::now()+Duration::from_secs(30);
                 loop {
+                    let now=store::now();
+                    if now.saturating_sub(last)>30 {let _=child.kill();let _=child.wait();return Ok("unknown".into());}
+                    last=now;
                     if child.try_wait()?.is_some() {break;}
                     if stopped.load(Ordering::Relaxed) || Instant::now()>=deadline {let _=child.kill();let _=child.wait();return Ok("unknown".into());}
                     thread::sleep(Duration::from_millis(100));
@@ -235,13 +238,14 @@ fn probe_loop(shared:Shared,stopped:Arc<AtomicBool>) {
                 let value:Value=serde_json::from_slice(&output.stdout)?;
                 Ok(match value["result"].as_str(){Some("reachable")=>"reachable",Some("unreachable")=>"unreachable",_=>"unknown"}.into())
             })().unwrap_or_else(|_|"unknown".into());
-            if store::now().saturating_sub(probe_started)>35{result="unknown".into();environment_next=0;}
-            if result=="unreachable" && dns::preflight(&config,"example.com").is_err(){result="unknown".into();environment_ok=false;environment_next=store::now()+30;}
-            let mut s=shared.0.lock().unwrap();if !environment_ok{s.probes.retain(|_,(v,_)|v=="unreachable");for h in s.health.values_mut(){h.observe("unknown",store::now());}}
+            if store::now().saturating_sub(last)>30{continue 'cycle;}
+            if result=="unreachable" && dns::preflight(&config,"example.com").is_err(){result="unknown".into();}
+            if store::now().saturating_sub(last)>30{continue 'cycle;}
+            last=store::now();
+            let mut s=shared.0.lock().unwrap();
             if s.runtime.nodes.iter().any(|n|n.uuid==node.uuid && probe_key(n,&ip)==key){if node.relay.is_some() && s.relays.lock().unwrap().get(&node.port).is_none_or(|r|r.upstream=="engine_exited" || r.recovery_state=="exhausted"){result="unreachable".into();}s.health.entry(node.uuid.clone()).or_default().observe(&result,store::now());s.probes.insert(key,(result,store::now()));}
             if let Ok(dir)=store::home(){if store::save(&dir.join("autoip-health.json"),&s.probes).is_err(){eprintln!("Could not persist AutoIP health");}}
         }
-        last=store::now();
         for _ in 0..5 {if stopped.load(Ordering::Relaxed) {return;}thread::sleep(Duration::from_secs(1));}
     }
 }

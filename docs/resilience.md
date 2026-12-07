@@ -65,8 +65,9 @@ until `dohsub restart`. A successful TCP dial resets the sequence; this does not
 claim that the protocol or a particular destination is healthy.
 
 A recovery attempt requests fresh DoH data while respecting resolver single-flight
-and DNS failure backoff. Valid cached data may still be used if refresh fails;
-expired data is never used. Multiple returned addresses share the 10-second TCP
+and DNS failure backoff. When the DoH connection fails, the resolver reuses the last validated public IPv4
+addresses for the same hostname and DoH endpoint, including after expiry or restart.
+A fallback result is retried after a short interval. A negative answer clears that history. Multiple returned addresses share the 10-second TCP
 budget, so one unreachable address cannot consume the entire budget. Existing
 connections, node selection, credentials and traffic rules remain unchanged.
 Routine TTL-based DNS maintenance remains independent of TCP recovery, including
@@ -139,8 +140,7 @@ Unavailable name example: `Relay-US1 · AutoIP · unreachable`. The marker follo
 ## Sleep recovery and stable publication / 休眠恢复与稳定发布
 
 With the unified gateway, supported configured nodes stay in subscriptions even
-when DNS expires. No expired IP is supplied to the forwarding engine: its strict
-DNS validation remains in place. Removal is reserved for configuration/source
+when DNS expires. The forwarding engine can reuse DNS history during a connection outage. Removal is reserved for configuration/source
 changes or unsupported transports.
 
 Node health is persisted in `node-health.json`. A missing, stale or inconclusive

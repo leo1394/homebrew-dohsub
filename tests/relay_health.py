@@ -4,6 +4,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import tempfile
@@ -46,6 +47,7 @@ def main():
                 time.sleep(.1)
             raise AssertionError('Relay health did not reach expected state')
         command('import','--file',root/'node.json')
+        write(state/'autoip-health.json',json.dumps({'prior-failure':['unreachable',int(time.time())]}))
         # Foreground startup must survive unavailable DoH.
         log = open(root/'service.log','w+')
         process = subprocess.Popen([str(BINARY),'run'],env=env,stdout=log,stderr=log)
@@ -102,6 +104,28 @@ def main():
             assert process.poll() is None, 'DNS outage killed the service'
             flag.unlink()
             wait(lambda v:next(iter(v['relay_health'].values()))['dns_state']=='ready',15)
+            # Only the fixture daemon's long-lived engine is terminated.
+            children=subprocess.check_output(['ps','-axo','pid=,ppid=,comm='],text=True)
+            engines=[int(fields[0]) for line in children.splitlines()
+                     if len(fields:=line.strip().split(None,2))==3 and fields[1]==str(process.pid)
+                     and 'dohsub-relay-' in fields[2] and '--probe' not in subprocess.run(
+                         ['ps','-o','args=','-p',fields[0]],capture_output=True,text=True).stdout]
+            assert len(engines)==1
+            os.kill(engines[0],signal.SIGKILL)
+            wait(lambda v:next(iter(v['relay_health'].values()))['upstream']=='engine_exited')
+            wait(lambda v:next(iter(v['relay_health'].values()))['dns_state']=='ready'
+                 and next(iter(v['relay_health'].values()))['upstream']=='unverified')
+            rejected_request()  # Same gateway address and credentials reach the replacement.
+            assert status()['pid']==process.pid
+            assert 'prior-failure' in json.loads((state/'autoip-health.json').read_text())
+            os.kill(process.pid,signal.SIGSTOP)
+            try:time.sleep(32)
+            finally:os.kill(process.pid,signal.SIGCONT)
+            wait(lambda _: 'prior-failure' not in json.loads((state/'autoip-health.json').read_text()),25)
+            wait(lambda v:next(iter(v['relay_health'].values()))['dns_state']=='ready'
+                 and next(iter(v['relay_health'].values()))['upstream']=='unverified',15)
+            rejected_request()
+            assert status()['pid']==process.pid
             command('stop');process.wait(timeout=15)
             assert process.returncode==0
             diagnostic=state/'relay-diagnostics.jsonl'

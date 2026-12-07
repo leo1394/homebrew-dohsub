@@ -17,7 +17,7 @@ use store::{Config, Lock};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 fn fail(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> { Box::new(io::Error::other(message.into())) }
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const RELEASE_DATE: &str = "2026-12-04";
+const RELEASE_DATE: &str = "2026-12-07";
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 fn version_text() -> String { format!("dohsub version {} ({})\n{}\n",VERSION,RELEASE_DATE,REPOSITORY) }
 
@@ -192,7 +192,7 @@ fn run() -> Result<()> {
             let doh=url::Url::parse(config.doh.as_deref().ok_or_else(||fail("DoH is not configured"))?)?;
             if doh.host_str().and_then(|h|h.parse::<std::net::IpAddr>().ok()).is_none() {return Err(fail("Relay DoH needs an IP-literal HTTPS endpoint to avoid system DNS bootstrap"));}
             config.interface=Some(format!("if!{}",interface));
-            let (ips,ttl)=if nodes::public_ip(&host) {(vec![host],3600)} else {dns::resolve(&config,&host).map_err(|_|fail("Independent relay DoH failed"))?};
+            let (ips,ttl)=if nodes::public_ip(&host) {(vec![host],3600)} else {dns::relay_addresses(&store::home()?,&config,&host)?};
             println!("{}",serde_json::json!({"ips":ips,"ttl":ttl}));return Ok(());
         },
         _=>()
@@ -216,7 +216,7 @@ fn run() -> Result<()> {
         },
         Action::Import{file,domain,yes}=>{let bytes=store::read(&expand(&file))?;let text=std::str::from_utf8(&bytes).map_err(|_|fail("Node file is not UTF-8"))?;import_text(&dir,text,domain.as_deref(),yes,false)?;},
         Action::Add{domain,yes}=>{let text=clipboard(None)?;import_text(&dir,&text,domain.as_deref(),yes,true)?;},
-        Action::Restart=>{let _config_guard=Lock::acquire(&dir.join("config.lock"),true)?;let c:Config=store::load(&dir.join("config.json"))?;let nodes=load_nodes(&dir)?;dns::preflight(&c,nodes.iter().find(|n|n.relay.is_none() && !nodes::public_ip(&n.host)).map(|n|n.host.as_str()).unwrap_or("example.com"))?;if service::running(&dir){service::stop(&dir)?;}started(&dir,c,false)?;},
+        Action::Restart=>{let _config_guard=Lock::acquire(&dir.join("config.lock"),true)?;let c:Config=store::load(&dir.join("config.json"))?;let nodes=load_nodes(&dir)?;dns::startup_preflight(&dir,&c,&nodes)?;if service::running(&dir){service::stop(&dir)?;}started(&dir,c,false)?;},
         Action::Stop=>{if service::running(&dir){service::stop(&dir)?;println!("dohsub stopped.");}else{println!("dohsub is already stopped.");}},
         Action::List=>{let nodes=load_nodes(&dir)?;let active=service::request(&dir,service::Request::Status).ok();for n in &nodes {let published=active.as_ref().and_then(|s|s["nodes"].as_array()).is_some_and(|ns|ns.iter().any(|v|v["uuid"]==n.uuid && v["published"]==true));println!("{}\t{}\t{}:{}\t{}",n.uuid,n.tag(),n.host,n.port,if published{"published (active tag)"}else{"staged / unresolved"});}println!("{} staged node(s). Service: {}",nodes.len(),active.as_ref().and_then(|v|v["status"].as_str()).unwrap_or("stopped"));if let Some(value)=active {println!("Active: {} nodes; {} published. DNS retries: {}",value["node_count"],value["published_node_count"],value["dns_retries"]);}},
         Action::Refresh=>{let v=service::request(&dir,service::Request::Refresh)?;println!("Loaded {} node(s); one DNS refresh queued. Use list to inspect results, then refresh QX.",v["loaded_nodes"]);},

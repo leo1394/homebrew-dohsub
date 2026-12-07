@@ -74,8 +74,35 @@ impl Diagnostics {
         if self.append(&data).is_err() && !self.warned {self.warned=true;eprintln!("time={} relay diagnostics unavailable; check private log permissions and disk space",crate::store::now());}
     }
 }
-pub struct Engines(Vec<Child>,pub Health,pub std::collections::BTreeMap<String,Node>);
-impl Drop for Engines {fn drop(&mut self) {for child in &mut self.0 {let _=child.kill();let _=child.wait();}}}
+fn spawn_engine(exe:&std::path::Path,input:&[u8],port:u16,health:Health,diagnostics:Arc<Mutex<Diagnostics>>)->Result<(Child,thread::JoinHandle<()>)> {
+    let mut child=Command::new(exe).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    if let Err(e)=child.stdin.take().unwrap().write_all(input){let _=child.kill();let _=child.wait();return Err(e.into());}
+    let stdout=child.stdout.take().unwrap();
+    let (tx,rx)=mpsc::channel();
+    let reader=thread::spawn(move||{
+        let mut last_log=0;let mut logged_failure=false;
+        let mut reader=BufReader::new(stdout);let mut line=String::new();let _=reader.read_line(&mut line);if line=="READY\n"{health.lock().unwrap().insert(port,RelayHealth::default());}let _=tx.send(line.clone());
+        loop {
+            line.clear();if reader.read_line(&mut line).unwrap_or(0)==0 {break;}
+            if line.len()<=4096 {if let Ok(value)=serde_json::from_str(&line) {if let Some(state)=health.lock().unwrap().get_mut(&port) {let revision=state.dns_revision;let dns_retry=state.retry_at;state.update(&value);
+                let now=crate::store::now();let failed=state.last_failure>0;
+                if value["event"]=="recovery" || revision!=state.dns_revision || dns_retry!=state.retry_at || now.saturating_sub(last_log)>=30 || (failed && !logged_failure) {
+                    diagnostics.lock().unwrap().record(port,state);last_log=now;logged_failure|=failed;
+                }
+            }}}
+        }
+        if let Some(state)=health.lock().unwrap().get_mut(&port){state.dns_expires=0;state.upstream="engine_exited".into();diagnostics.lock().unwrap().record(port,state);}
+    });
+    if rx.recv_timeout(Duration::from_secs(5)).ok().as_deref()!=Some("READY\n"){
+        let _=child.kill();let _=child.wait();let _=reader.join();return Err(fail("Relay startup failed; no engines left running"));
+    }
+    Ok((child,reader))
+}
+pub struct Engines(Vec<(mpsc::Sender<()>,thread::JoinHandle<()>)>,pub Health,pub std::collections::BTreeMap<String,Node>);
+impl Drop for Engines {fn drop(&mut self) {
+    for (stop,_) in &self.0 {let _=stop.send(());}
+    for (_,worker) in self.0.drain(..){let _=worker.join();}
+}}
 impl Engines {
     pub fn start(nodes:&[Node],config:&crate::store::Config)->Result<Self> {
         if !(16..=4096).contains(&config.relay_max_connections) {return Err(fail("relay_max_connections must be between 16 and 4096"));}
@@ -91,28 +118,32 @@ impl Engines {
             let mut private=node.clone();for(k,v)in &mut private.options{if k=="password"{*v=crate::store::random_token()?;}}let node=&private;
             engines.2.insert(node.uuid.clone(),node.clone());
             let exe=executable()?;
-            let mut child=Command::new(exe).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_|fail("Missing dohsub-relay helper; build/install it next to dohsub"))?;
             let input=serde_json::json!({"resolver":std::env::current_exe()?,"interface":config.interface,"listen_port":node.port,"max_connections":config.relay_max_connections,"username":node.options.iter().find(|(k,_)|k=="username").map(|(_,v)|v),"password":node.options.iter().find(|(k,_)|k=="password").map(|(_,v)|v),"node":node.relay});
-            let mut stdin=child.stdin.take().unwrap();let stdout=child.stdout.take().unwrap();
-            engines.0.push(child);
-            stdin.write_all(serde_json::to_string(&input)?.as_bytes())?;drop(stdin);
-            let health=engines.1.clone();let port=node.port;health.lock().unwrap().insert(port,RelayHealth::default());
-            let diagnostics=diagnostics.clone();
-            let (tx,rx)=mpsc::channel();thread::spawn(move||{
-                let mut last_log=0;let mut logged_failure=false;
-                let mut reader=BufReader::new(stdout);let mut line=String::new();let _=reader.read_line(&mut line);let _=tx.send(line.clone());
+            let input=serde_json::to_vec(&input)?;
+            let health=engines.1.clone();let port=node.port;let diagnostics=diagnostics.clone();
+            let spawn=move || spawn_engine(&exe,&input,port,health.clone(),diagnostics.clone());
+            let (mut child,mut reader)=spawn()?;
+            let (stop,rx)=mpsc::channel();
+            let worker=thread::spawn(move||{
+                let mut delay=1;
+                let mut started=std::time::Instant::now();
+                let mut last_tick=crate::store::now();
                 loop {
-                    line.clear();if reader.read_line(&mut line).unwrap_or(0)==0 {break;}
-                    if line.len()<=4096 {if let Ok(value)=serde_json::from_str(&line) {if let Some(state)=health.lock().unwrap().get_mut(&port) {let revision=state.dns_revision;let dns_retry=state.retry_at;state.update(&value);
-                        let now=crate::store::now();let failed=state.last_failure>0;
-                        if value["event"]=="recovery" || revision!=state.dns_revision || dns_retry!=state.retry_at || now.saturating_sub(last_log)>=30 || (failed && !logged_failure) {
-                            diagnostics.lock().unwrap().record(port,state);last_log=now;logged_failure|=failed;
-                        }
-                    }}}
+                    if rx.recv_timeout(Duration::from_secs(1))!=Err(mpsc::RecvTimeoutError::Timeout){break;}
+                    let now=crate::store::now();let resumed=now.saturating_sub(last_tick)>30;last_tick=now;
+                    if !resumed && matches!(child.try_wait(),Ok(None)){continue;}
+                    if resumed{delay=1;eprintln!("time={now} recovery: restarting relay on port {port} after execution gap");}
+                    let _=child.kill();let _=child.wait();let _=reader.join();
+                    if started.elapsed()>=Duration::from_secs(60){delay=1;}
+                    loop {
+                        if rx.recv_timeout(Duration::from_secs(delay))!=Err(mpsc::RecvTimeoutError::Timeout){return;}
+                        delay=(delay*2).min(30);
+                        if let Ok(next)=spawn(){(child,reader)=next;started=std::time::Instant::now();last_tick=crate::store::now();break;}
+                    }
                 }
-                if let Some(state)=health.lock().unwrap().get_mut(&port) {state.dns_expires=0;state.upstream="engine_exited".into();diagnostics.lock().unwrap().record(port,state);}
+                let _=child.kill();let _=child.wait();let _=reader.join();
             });
-            if rx.recv_timeout(Duration::from_secs(5)).ok().as_deref()!=Some("READY\n") {return Err(fail("Relay startup failed; no engines left running"));}
+            engines.0.push((stop,worker));
         }
         Ok(engines)
     }

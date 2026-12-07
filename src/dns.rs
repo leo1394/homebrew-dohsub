@@ -14,6 +14,9 @@ pub fn validate_url(value: &str) -> Result<()> {
     Ok(())
 }
 pub fn query(config: &Config, host: &str) -> Result<Message> {
+    query_with_budget(config,host,10)
+}
+fn query_with_budget(config:&Config,host:&str,seconds:u64)->Result<Message> {
     let doh = config.doh.as_deref().ok_or_else(|| fail("DoH is not configured; run dohsub config set --doh HTTPS_URL"))?;
     validate_url(doh)?;
     let name = Name::from_ascii(host).map_err(|_| fail("Invalid DNS name"))?;
@@ -24,7 +27,7 @@ pub fn query(config: &Config, host: &str) -> Result<Message> {
     url.set_query(None);
     for (k,v) in pairs { url.query_pairs_mut().append_pair(&k,&v); }
     url.query_pairs_mut().append_pair("dns", &URL_SAFE_NO_PAD.encode(packet));
-    let deadline=Instant::now()+Duration::from_secs(10);
+    let deadline=Instant::now()+Duration::from_secs(seconds);
     for attempt in 0..3 {
         let remaining=deadline.saturating_duration_since(Instant::now()).as_secs_f64().min(8.0);
         if remaining<0.1 {break;}
@@ -37,10 +40,11 @@ pub fn query(config: &Config, host: &str) -> Result<Message> {
         let result = child.wait_with_output()?;
         input_result?;
         if result.status.success() {return parse_response(&result.stdout,&name);}
-        if attempt==2 || !matches!(result.status.code(),Some(6|7|16|18|28|35|52|55|56|92)) {break;}
+        if !matches!(result.status.code(),Some(6|7|16|18|28|35|52|55|56|92)) {return Err(fail("DoH HTTPS request rejected"));}
+        if attempt==2 {break;}
         std::thread::sleep(Duration::from_millis(100*(attempt+1)).min(deadline.saturating_duration_since(Instant::now())));
     }
-    Err(fail("DoH HTTPS request failed within retry budget; URL credentials were not logged"))
+    Err(std::io::Error::new(std::io::ErrorKind::NotConnected,"DoH HTTPS request failed within retry budget; URL credentials were not logged").into())
 }
 pub fn parse_response(bytes: &[u8], name: &Name) -> Result<Message> {
     let answer = Message::from_vec(bytes).map_err(|_| fail("DoH returned malformed DNS data"))?;
@@ -68,6 +72,56 @@ pub fn addresses(answer: &Message, host: &str) -> std::result::Result<(Vec<Strin
 }
 pub fn resolve(config: &Config, host: &str) -> std::result::Result<(Vec<String>,u64), Failure> {
     match query(config,host) { Ok(answer)=>addresses(&answer,host), Err(_)=>Err(Failure {reason:Reason::Transient}) }
+}
+// Keep DNS history scoped to the configured resolver, including its URL parameters.
+fn history_path(dir:&std::path::Path,config:&Config,host:&str)->std::path::PathBuf {
+    use sha2::{Digest,Sha256};
+    let key=format!("{}\0{}",config.doh.as_deref().unwrap_or(""),host.to_ascii_lowercase());
+    dir.join(format!("dns-history-{:x}.json",Sha256::digest(key.as_bytes())))
+}
+fn disconnected(error:&(dyn std::error::Error + Send + Sync + 'static))->bool {
+    error.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::NotConnected)
+}
+pub fn history(dir:&std::path::Path,config:&Config,host:&str)->Result<Vec<String>> {
+    use crate::store;
+    let path=history_path(dir,config,host);
+    if path.exists(){
+        let ips:Vec<String>=store::load(&path)?;
+        return Ok(ips.into_iter().filter(|ip|public_ip(ip)).collect());
+    }
+    // Older installations retained native node addresses only in dns-cache.json.
+    let saved:serde_json::Value=store::load(&dir.join("dns-cache.json"))?;
+    if saved["doh"].as_str()==config.doh.as_deref() && saved["retries"][host]["negative"]!=true {
+        if let Some(ip)=saved["cache"][host]["ip"].as_str().filter(|ip|public_ip(ip)){return Ok(vec![ip.into()]);}
+    }
+    Ok(Vec::new())
+}
+pub fn relay_addresses(dir:&std::path::Path,config:&Config,host:&str)->Result<(Vec<String>,u64)> {
+    let path=history_path(dir,config,host);
+    let previous=history(dir,config,host)?;
+    match query_with_budget(config,host,if previous.is_empty(){10}else{2}){
+        Ok(answer)=>match addresses(&answer,host){
+            Ok((ips,ttl))=>{crate::store::save(&path,&ips)?;Ok((ips,ttl))}
+            Err(e)=>{if e.reason==Reason::Negative{crate::store::save(&path,&Vec::<String>::new())?;}Err(fail("DoH returned no usable upstream address"))}
+        },
+        Err(e) if disconnected(e.as_ref())=>{
+            if previous.is_empty(){Err(e)}else{Ok((previous,30))}
+        }
+        Err(e)=>Err(e),
+    }
+}
+pub fn startup_preflight(dir:&std::path::Path,config:&Config,nodes:&[crate::nodes::Node])->Result<()> {
+    let host=nodes.iter().find(|n|n.relay.is_none() && !public_ip(&n.host)).map(|n|n.host.as_str()).unwrap_or("example.com");
+    match preflight(config,host){
+        Err(e) if disconnected(e.as_ref())=>{
+            for n in nodes{
+                let upstream=n.relay.as_ref().and_then(|r|r["host"].as_str()).unwrap_or(&n.host);
+                if !history(dir,config,upstream)?.is_empty(){return Ok(());}
+            }
+            Err(e)
+        }
+        result=>result,
+    }
 }
 pub fn preflight(config: &Config, host: &str) -> Result<()> {
     query(config,host)?; // A valid NXDOMAIN/REFUSED response still proves the endpoint is reachable.

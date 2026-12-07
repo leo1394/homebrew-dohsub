@@ -35,7 +35,7 @@ def main():
             attempts.unlink(missing_ok=True)
             env = dict(os.environ, DOHSUB_HOME=str(root), PATH=str(root)+':'+os.environ['PATH'], ATTEMPTS=str(attempts), FAIL_MODE=mode)
             started = time.monotonic()
-            result = subprocess.run([str(BINARY),'__relay-resolve','--host','fixture.example','--interface','en0'],env=env,capture_output=True,text=True,timeout=13)
+            result = subprocess.run([str(BINARY),'__relay-resolve','--host',mode+'.example','--interface','en0'],env=env,capture_output=True,text=True,timeout=13)
             assert (result.returncode == 0) == success, (mode, 'resolver outcome mismatch')
             assert int(attempts.read_text()) == expected_calls, (mode, 'unbounded or missing retries')
             assert time.monotonic()-started < 12
