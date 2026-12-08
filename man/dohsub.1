@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH dohsub 1  "dohsub 0.2.12"
+.TH dohsub 1  "dohsub 0.2.13"
 .SH NAME
 dohsub \- Serve a local QX subscription with automatically updated DoH\-resolved IPv4 addresses.
 .SH SYNOPSIS
@@ -56,7 +56,7 @@ dohsub\-refresh(1)
 Load staged nodes and queue one immediate DNS refresh, bypassing backoff once
 .TP
 dohsub\-remove(1)
-Remove one node by UUID or unambiguous exact tag; reload if running
+Remove nodes by UUID or unique exact tag; omit arguments for the multi\-select picker
 .TP
 dohsub\-copy\-resource(1)
 Copy the private QX server_remote subscription line to the clipboard
@@ -87,7 +87,7 @@ Examples:
 
 macOS and Linux. curl is required for HTTPS. State: ~/.dohsub (private).
 .SH VERSION
-v0.2.12
+v0.2.13
 .SH DESCRIPTION
 The resident service binds only to 127.0.0.1. It resolves unique node hostnames using
 HTTPS GET with an RFC 8484 DNS wire query, then publishes authenticated SOCKS5 gateway nodes. Selected traffic is forwarded

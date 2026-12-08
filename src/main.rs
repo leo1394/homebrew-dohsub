@@ -7,7 +7,9 @@ mod sources;
 mod relay;
 mod dns;
 mod nodes;
+mod remove;
 mod service;
+mod endpoint;
 mod store;
 mod upgrade;
 
@@ -63,8 +65,8 @@ enum Action {
     List,
     #[command(about="Load staged nodes and queue one immediate DNS refresh, bypassing backoff once", after_help="Example: dohsub refresh\nRequires a running daemon. Returns after queuing; use list to inspect results. Does not force QX to fetch its subscription.")]
     Refresh,
-    #[command(about="Remove one node by UUID or unambiguous exact tag; reload if running", after_help="Example: dohsub remove 'Example-US'\nUse UUID from list when names collide; otherwise use the original tag without generated suffixes. restore can undo the latest node modification.")]
-    Remove { #[arg(value_hint=ValueHint::Other)] name: String },
+    #[command(about="Remove nodes by UUID or unique exact tag; omit arguments for the multi-select picker", after_help="Examples: dohsub remove UUID1 UUID2; dohsub remove 'Example-US'; dohsub remove\nAll targets must match before removal. Use restore to undo the batch.")]
+    Remove { #[arg(value_name="UUID_OR_TAG",value_hint=ValueHint::Other)] targets: Vec<String> },
     #[command(about="Copy the private QX server_remote subscription line to the clipboard", after_help="Example: dohsub copy-resource\nRequires a running service. Paste into QX [server_remote], save and manually refresh. The URL contains an access token; keep it private.")]
     CopyResource,
     #[command(about="Restore the node snapshot from before the latest modification; reload if running", after_help="Example: dohsub restore\nSwaps current and previous snapshots, so restore can also undo itself. Does not restore settings or DNS cache.")]
@@ -220,7 +222,7 @@ fn run() -> Result<()> {
         Action::Stop=>{if service::running(&dir){service::stop(&dir)?;println!("dohsub stopped.");}else{println!("dohsub is already stopped.");}},
         Action::List=>{let nodes=load_nodes(&dir)?;let active=service::request(&dir,service::Request::Status).ok();for n in &nodes {let published=active.as_ref().and_then(|s|s["nodes"].as_array()).is_some_and(|ns|ns.iter().any(|v|v["uuid"]==n.uuid && v["published"]==true));println!("{}\t{}\t{}:{}\t{}",n.uuid,n.tag(),n.host,n.port,if published{"published (active tag)"}else{"staged / unresolved"});}println!("{} staged node(s). Service: {}",nodes.len(),active.as_ref().and_then(|v|v["status"].as_str()).unwrap_or("stopped"));if let Some(value)=active {println!("Active: {} nodes; {} published. DNS retries: {}",value["node_count"],value["published_node_count"],value["dns_retries"]);}},
         Action::Refresh=>{let v=service::request(&dir,service::Request::Refresh)?;println!("Loaded {} node(s); one DNS refresh queued. Use list to inspect results, then refresh QX.",v["loaded_nodes"]);},
-        Action::Remove{name}=>{let _guard=Lock::acquire(&dir.join("nodes.lock"),true)?;let old=load_nodes(&dir)?;let selected=old.iter().filter(|n|n.uuid==name || n.tag()==name).collect::<Vec<_>>();if selected.len()>1{return Err(fail("Ambiguous name; use the node UUID from list"));}let new=old.iter().filter(|n|n.uuid!=name && n.tag()!=name).cloned().collect::<Vec<_>>();if old.len()==new.len(){return Err(fail("No node with that exact tag; use dohsub list"));}change_nodes(&dir,&new)?;if service::running(&dir){service::request(&dir,service::Request::Reload)?;}println!("Removed node. Use restore to undo.");},
+        Action::Remove{targets}=>remove::run(&dir,targets)?,
         Action::Restore=>{let _guard=Lock::acquire(&dir.join("nodes.lock"),true)?;let path=dir.join("nodes.previous.json");if !path.exists(){return Err(fail("No previous node snapshot"));}let previous:Vec<nodes::Node>=store::load(&path)?;change_nodes(&dir,&previous)?;if service::running(&dir){service::request(&dir,service::Request::Reload)?;}println!("Restored {} node(s).",previous.len());},
         Action::CopyResource=>{let active=service::request(&dir,service::Request::Status)?;let port=active["port"].as_u64().ok_or_else(||fail("Invalid service port"))?;let text=format!("http://127.0.0.1:{}/sub/{}/nodes.conf, tag=dohsub, update-interval=60, opt-parser=false, enabled=true",port,store::token(&dir)?);clipboard(Some(&text))?;println!("Private QX subscription line copied. Paste into [server_remote] and refresh.");},
         Action::Run=>service::foreground(&dir)?,

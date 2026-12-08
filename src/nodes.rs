@@ -13,6 +13,7 @@ impl Node {
     }
     pub fn render(&self, address: &str) -> String {
         let opts = self.options.iter().map(|(k,v)| format!("{}={}", k, if k == "tag" && self.relay.is_none() { self.subscription_tag() } else { v.clone() })).collect::<Vec<_>>().join(", ");
+        let address=if address.parse::<std::net::Ipv6Addr>().is_ok(){format!("[{address}]")}else{address.to_string()};
         format!("{}={}:{}, {}", if self.relay.is_some() {"socks5"} else {"shadowsocks"}, address, self.port, opts)
     }
 }
@@ -30,6 +31,8 @@ pub fn render_yaml(nodes: &[(&Node,String)]) -> Result<String> {
                 "tag"=>(),
                 "password"=>value["password"]=text.clone().into(),
                 "method" if !relay=>value["cipher"]=text.clone().into(),
+                "over-tls" if relay && text=="true"=>value["tls"]=true.into(),
+                "tls-verification" if relay && text=="true"=>value["skip-cert-verify"]=false.into(),
                 "username" if relay=>value["username"]=text.clone().into(),
                 "fast-open"|"udp-relay"=>{
                     let flag=match text.as_str() {"true"=>true,"false"=>false,_=>return Err(fail("YAML requires boolean transport options"))};

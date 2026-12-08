@@ -1,6 +1,6 @@
 [package]
 name = "dohsub"
-version = "0.2.12"
+version = "0.2.13"
 edition = "2021"
 rust-version = "1.94"
 description = "A small local subscription server with DNS-over-HTTPS address updates"
@@ -21,6 +21,7 @@ hickory-proto = { version = "0.24", default-features = false }
 tiny_http = "0.12"
 semver = "1"
 sha2 = "0.10"
+inquire = { version = "0.7.5", default-features = false, features = ["crossterm"] }
 
 [profile.release]
 lto = true

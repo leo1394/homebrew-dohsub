@@ -280,20 +280,24 @@ fn http_server(server: Arc<tiny_http::Server>, shared: Shared, dir:std::path::Pa
         let valid_host=format!("127.0.0.1:{}",s.runtime.config.port);
         let localhost=format!("localhost:{}",s.runtime.config.port);
         let host=request.headers().iter().find(|h|h.field.equiv("Host")).map(|h|h.value.as_str());
+        let local=if host==Some(localhost.as_str()){"localhost"}else{"127.0.0.1"};
+        let endpoint=crate::endpoint::advertised(request.headers(),&dir,local,gateway_port);
         let origin=request.headers().iter().any(|h|h.field.equiv("Origin"));
-        let valid_request=(host==Some(valid_host.as_str()) || host==Some(localhost.as_str())) && !origin && request.method()==&tiny_http::Method::Get && request.url().split_once('?').is_none_or(|(_,q)|q=="format=yaml");
+        let valid_request=endpoint.is_some() && (host==Some(valid_host.as_str()) || host==Some(localhost.as_str())) && !origin && request.method()==&tiny_http::Method::Get && request.url().split_once('?').is_none_or(|(_,q)|q=="format=yaml");
         if valid_request {if let Some(a)=account.as_ref().filter(|a|a.allowed()){if let Some(generation)=refresh.observe(&a.id,store::now()){drop(s);refresh.wait_result(generation);s=shared.0.lock().unwrap();}}}
-        let (code,body,content_type)=if (host!=Some(valid_host.as_str()) && host!=Some(localhost.as_str())) || origin {(403,"Forbidden\n".into(),"text/plain")}
+        let (code,body,content_type)=if (host!=Some(valid_host.as_str()) && host!=Some(localhost.as_str())) || origin || endpoint.is_none() {(403,"Forbidden\n".into(),"text/plain")}
             else if request.method()!=&tiny_http::Method::Get && request.method()!=&tiny_http::Method::Head {(405,"Method not allowed\n".into(),"text/plain")}
             else if request.url()=="/health" {(200,health(&s).to_string(),"application/json")}
-            else if let Some(account)=account {
+            else if let (Some(account),Some(endpoint))=(account,endpoint) {
                 if !account.allowed(){(403,"Subscription quota exhausted\n".into(),"text/plain")}else{
                 let names=crate::identity::display(&s.runtime.nodes);
                 let owned=available(&s).into_iter().filter(|(n,_)|crate::gateway::supported(n)).map(|(n,_ip)|{
                     let display=names.iter().find(|v|v.uuid==n.uuid).unwrap_or(n);
                     let mut node=display.clone();
                     if s.health.get(&n.uuid).is_some_and(|h|h.status(store::now())=="unreachable") {for(k,v)in &mut node.options{if k=="tag"{v.push_str(if n.relay.is_some(){" · unreachable"}else{" · AutoIP · unreachable"});}}}
-                    (crate::gateway::project(&node,&account,gateway_port),"127.0.0.1".to_string())
+                    let mut projected=crate::gateway::project(&node,&account,endpoint.port);
+                    if endpoint.tls{projected.options.extend([("over-tls".into(),"true".into()),("tls-verification".into(),"true".into())]);}
+                    (projected,endpoint.host.clone())
                 }).collect::<Vec<_>>();
                 let nodes=owned.iter().map(|(n,ip)|(n,ip.clone())).collect::<Vec<_>>();
                 let query=request.url().split_once('?').map(|(_,q)|q);

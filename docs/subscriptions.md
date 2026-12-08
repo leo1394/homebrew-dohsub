@@ -90,3 +90,32 @@ preserves usage and selects the corresponding current window.
 首次迁移保留已有用量。缺少创建时间的旧有限额订阅使用已有统计起点；
 连统计起点也没有时使用迁移时间，无法重建未知的历史创建日期。
 订阅身份、URL、凭据和启用状态保持不变。已结束周期的计数不归档。
+
+### Nginx 自适应订阅入口示例
+
+**版本要求：安装或升级时，使用 Nginx 官方 Stable 分支的最新补丁版本，并核对适用于该部署的安全公告，确认已包含相应修复。** 可用 `nginx -v` 查看安装版本。[官方下载页](https://nginx.org/en/download.html) · [官方安全公告](https://nginx.org/en/security_advisories.html)
+
+以下示例放在 Nginx 的 `http` 块内。假设上游 HTTPS 入口已终止 TLS，并将原始域名传给本机 Nginx。替换示例域名、监听端口和 dohsub 的本机订阅端口。节点端口 `8443` 需要单独配置 TLS 转发到 dohsub 的 SOCKS5 网关。
+
+```nginx
+server {
+    listen 127.0.0.1:18080;
+    server_name subscriptions.example.com;
+    if ($host != subscriptions.example.com) { return 403; }
+    access_log off;
+
+    location ~ ^/sub/[A-Za-z0-9_-]+/nodes\.conf$ {
+        limit_except GET { deny all; }
+        proxy_set_header Host 127.0.0.1:18000;
+        proxy_set_header X-Dohsub-Host $host;
+        proxy_set_header X-Dohsub-Port 8443;
+        proxy_set_header X-Dohsub-Tls true;
+        include /etc/nginx/snippets/dohsub-ingress-key.conf;
+        proxy_pass http://127.0.0.1:18000;
+    }
+
+    location / { return 404; }
+}
+```
+
+用 `openssl rand -hex 32` 生成专用随机密钥。将其保存为 dohsub 状态目录中的 `ingress.key`，由服务用户持有，权限设为 `0600`。在受限读取的 Nginx snippet 中写入 `proxy_set_header X-Dohsub-Key <同一密钥>;`。部署后运行 `nginx -t`，通过再重载。直接从回环地址拉取订阅的 Mihomo 客户端继续使用本机网关。

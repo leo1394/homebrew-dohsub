@@ -91,7 +91,7 @@ dohsub config set --clear-interface
 | `status` | 查看运行/停止状态、PID、监听地址、节点加载/发布数量及已保存配置概况；只读，不输出凭据 |
 | `list` | 查看暂存节点、运行中发布数量及重试状态，不显示密码 |
 | `refresh` | 加载暂存节点，并立即安排一轮 DNS 刷新；QX 仍需另外刷新 |
-| `remove UUID` | 按 UUID 或无歧义的原始名称删除、备份，运行中立即加载 |
+| `remove [UUID_OR_TAG ...]` | 按多个 UUID 或唯一原始名称批量删除。不传参数时用方向键移动、空格勾选、回车删除、Esc 取消；一次 restore 可恢复整批。 |
 | `restore` | 与上一次修改前的节点快照交换，运行中立即加载 |
 | `restart` / `stop` | 仅管理 dohsub 后台进程 |
 | `copy-resource` | 重新复制含私有令牌的本地订阅配置行 |
