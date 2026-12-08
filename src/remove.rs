@@ -2,16 +2,15 @@ use crate::{change_nodes,fail,load_nodes,nodes::Node,service,Lock,Result};
 use std::{collections::HashSet,io::{self,IsTerminal},path::Path};
 
 fn select(dir:&Path)->Result<Vec<String>> {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal(){return Err(fail("Specify node UUIDs or exact tags when running without a terminal"));}
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal(){return Err(fail("Specify node UUIDs or exact tags when running without a terminal"));}
     let nodes=load_nodes(dir)?;
     if nodes.is_empty(){return Err(fail("No nodes to remove"));}
-    let labels=nodes.iter().map(|n|format!("{}  {}",n.tag().chars().filter(|c|!c.is_control()).collect::<String>(),n.uuid)).collect();
-    let chosen=inquire::MultiSelect::new("Select nodes to remove",labels).raw_prompt();
-    match chosen {
-        Ok(rows)=>Ok(rows.into_iter().map(|r|nodes[r.index].uuid.clone()).collect()),
-        Err(inquire::InquireError::OperationCanceled | inquire::InquireError::OperationInterrupted)=>Ok(Vec::new()),
-        Err(e)=>Err(e.into()),
-    }
+    let selected=crate::picker::pick(&nodes)?;
+    if selected.is_empty(){return Ok(Vec::new());}
+    eprintln!("Selected for removal:");
+    for &i in &selected {eprintln!("  {}",crate::picker::label(&nodes[i]));}
+    if !crate::confirm(&format!("Remove {} selected node(s)?",selected.len()))?{return Ok(Vec::new());}
+    Ok(selected.into_iter().map(|i|nodes[i].uuid.clone()).collect())
 }
 
 fn resolve(nodes:&[Node],targets:&[String],ids_only:bool)->Result<HashSet<String>> {

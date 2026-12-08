@@ -8,6 +8,7 @@ mod relay;
 mod dns;
 mod nodes;
 mod remove;
+mod picker;
 mod service;
 mod endpoint;
 mod store;

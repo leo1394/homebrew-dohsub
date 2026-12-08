@@ -91,7 +91,7 @@ dohsub config set --clear-interface
 | `status` | Show running/stopped state, PID, listener, active/published node counts and saved configuration; read-only, no credentials |
 | `list` | Show staged nodes, active publication counts and retry state; no passwords |
 | `refresh` | Load staged nodes and queue one immediate DNS round; refresh QX separately |
-| `remove [UUID_OR_TAG ...]` | Remove multiple nodes in one restorable batch. With no arguments, use arrows to navigate, Space to select and Enter to remove. |
+| `remove [UUID_OR_TAG ...]` | Remove multiple nodes in one restorable batch. With no arguments, use arrows or j/k to move, f/Space to toggle, F to toggle and advance, A to toggle all, and q/Esc to cancel. Enter reviews the selection; answer y to remove (default No). |
 | `restore` | Swap nodes with the one-level previous snapshot; reload if running |
 | `restart` / `stop` | Manage only the dohsub daemon |
 | `copy-resource` | Copy the token-bearing local QX subscription line |
