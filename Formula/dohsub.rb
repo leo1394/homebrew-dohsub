@@ -1,7 +1,7 @@
 class Dohsub < Formula
   desc "Local QX subscription server with private DNS-over-HTTPS node updates"
   homepage "https://github.com/leo1394/homebrew-dohsub"
-  version "0.2.13"
+  version "0.2.14"
   license all_of: ["MIT", "GPL-3.0-or-later"]
 
   head do
@@ -14,23 +14,23 @@ class Dohsub < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/leo1394/homebrew-dohsub/releases/download/v0.2.13/dohsub-aarch64-apple-darwin", using: :nounzip
-      sha256 "8bd349bc7064f29843e2756269150e4dda757c1e1c9ab9fa67c957fc5d373b06"
+      url "https://github.com/leo1394/homebrew-dohsub/releases/download/v0.2.14/dohsub-aarch64-apple-darwin", using: :nounzip
+      sha256 "f17059ec36a29605dd6cf03ef505fef335c494bc9ea0393bfc4b2a4f4c315ef5"
     end
     on_intel do
-      url "https://github.com/leo1394/homebrew-dohsub/releases/download/v0.2.13/dohsub-x86_64-apple-darwin", using: :nounzip
-      sha256 "9601b7344423a6e7cb0a2b60d6d2eccb1271bd28554b7225e2cc261d581d74ae"
+      url "https://github.com/leo1394/homebrew-dohsub/releases/download/v0.2.14/dohsub-x86_64-apple-darwin", using: :nounzip
+      sha256 "8faa21e00672847838594aa6821f6cafcd23765d231a8b4887a2f3b37a87e56a"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/leo1394/homebrew-dohsub/releases/download/v0.2.13/dohsub-aarch64-unknown-linux-gnu", using: :nounzip
-      sha256 "2c1cf30d57f144c3c52bed2aaf4a194435efaddf54408a7348f2c4f4cb02ba3d"
+      url "https://github.com/leo1394/homebrew-dohsub/releases/download/v0.2.14/dohsub-aarch64-unknown-linux-gnu", using: :nounzip
+      sha256 "e38953e7c421f9c1422364880888eeb5513fbd5e650afc2786034e3d78281234"
     end
     on_intel do
-      url "https://github.com/leo1394/homebrew-dohsub/releases/download/v0.2.13/dohsub-x86_64-unknown-linux-gnu", using: :nounzip
-      sha256 "a0c3ac25e45576b1fde5efc71ab171839320ee3d86e25731a51d32b9e5f2606a"
+      url "https://github.com/leo1394/homebrew-dohsub/releases/download/v0.2.14/dohsub-x86_64-unknown-linux-gnu", using: :nounzip
+      sha256 "2bef142c62d69bf07b30c0c46af25c28dc8c5ced27b49fb39d041f5b398c641e"
     end
   end
 
