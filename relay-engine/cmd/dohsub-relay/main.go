@@ -1,5 +1,6 @@
 package main
 import (
+ "sync/atomic"
  "crypto/rand"
  "errors"
  SS "github.com/sagernet/sing-shadowsocks"
@@ -44,7 +45,9 @@ type config struct {
  Node struct { Host string `json:"host"`; Port int `json:"port"`; Protocol string `json:"protocol"`; Method string `json:"method"`; Password string `json:"password"`; Params map[string]any `json:"params"`; Auth struct {Server string `json:"server_key"`; User string `json:"user_key"`} `json:"auth"` } `json:"node"`
 }
 func readBytes(c net.Conn,n int)([]byte,error){ b:=make([]byte,n);_,e:=io.ReadFull(c,b);return b,e }
+var connectionSequence uint64
 func handle(c net.Conn,cfg config) {
+ started:=time.Now();id:=atomic.AddUint64(&connectionSequence,1)
  defer c.Close();c.SetDeadline(time.Now().Add(15*time.Second))
  h,e:=readBytes(c,2);if e!=nil || h[0]!=5{return};methods,e:=readBytes(c,int(h[1]));if e!=nil{return};ok:=false;for _,m:=range methods{if m==2{ok=true}}
  if !ok{c.Write([]byte{5,255});return};c.Write([]byte{5,2})
@@ -60,7 +63,8 @@ func handle(c net.Conn,cfg config) {
  if papaya {wrapped=&asciiConn{Conn:upstream,server:server}}
  remote,e:=m.DialConn(wrapped,M.ParseSocksaddr(net.JoinHostPort(host,strconv.Itoa(int(port)))));if e!=nil{emitUpstream("handshake_failed");c.Write([]byte{5,1,0,1,0,0,0,0,0,0});return}
  if _,e=c.Write([]byte{5,0,0,1,0,0,0,0,0,0});e!=nil{return}
- remote=&observedConn{Conn:remote}
+ clientPort:=0;if addr,ok:=c.RemoteAddr().(*net.TCPAddr);ok{clientPort=addr.Port}
+ remote=&observedConn{Conn:remote,started:started,connectionID:id,clientPort:clientPort}
  emit(struct{Event string `json:"event"`;Reason string `json:"reason"`}{"closed",relayTraffic(c,remote,5*time.Minute)})
 }
 func methodForNode(cfg config)(SS.Method,[]byte,bool,error){

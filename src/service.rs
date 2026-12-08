@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::{BTreeMap, BTreeSet}, fs::{self, File, OpenOptions}, io::{BufRead, BufReader, Read, Write}, net::{TcpListener}, os::{fd::{AsRawFd, FromRawFd, RawFd}, unix::{fs::{MetadataExt, OpenOptionsExt, PermissionsExt}, process::CommandExt, net::{UnixListener, UnixStream}}}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{Arc, Mutex, Condvar, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
+use std::{collections::{BTreeMap, BTreeSet}, fs::{self, File, OpenOptions}, io::{BufRead, BufReader, Read, Write}, net::{TcpListener}, os::{fd::{AsRawFd, FromRawFd, RawFd}, unix::{fs::{MetadataExt, OpenOptionsExt, PermissionsExt}, process::CommandExt, net::{UnixListener, UnixStream}}}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{Arc, Mutex, Condvar, atomic::{AtomicBool, AtomicU64, Ordering}}, thread, time::{Duration, Instant}};
 use tiny_http::{Response, StatusCode, Header};
 use crate::{Result, fail, dns, nodes::{Node, public_ip}, store::{self, Config, Lock}};
 
@@ -199,14 +199,29 @@ fn probe_key(node:&Node,ip:&str)->String {
     use sha2::{Digest,Sha256};
     format!("{:x}",Sha256::digest(serde_json::to_vec(&(&node.uuid,&node.host,node.port,node.options.iter().filter(|(k,_)|k!="tag").collect::<Vec<_>>(),&node.relay,ip)).unwrap()))
 }
-fn probe_loop(shared:Shared,stopped:Arc<AtomicBool>) {
-    let mut last=store::now();
+// Sample independently of DNS and probe I/O so a slow probe cannot look like sleep.
+pub(crate) const WAKE_POLL:Duration=Duration::from_secs(3);
+pub(crate) fn execution_gap(previous:u64,now:u64)->bool {now.saturating_sub(previous)>=7}
+fn watch_wake(shared:Shared,stopped:Arc<AtomicBool>,generation:Arc<AtomicU64>) {
+    let mut previous=store::now();
+    while !stopped.load(Ordering::Relaxed) {
+        thread::sleep(WAKE_POLL);
+        let now=store::now();
+        if execution_gap(previous,now){
+            let mut s=shared.0.lock().unwrap();generation.fetch_add(1,Ordering::Relaxed);
+            s.probes.clear();s.force=true;shared.1.notify_all();
+            eprintln!("time={now} recovery: execution gap detected; DNS and health revalidation queued");
+        }
+        previous=now;
+    }
+}
+fn probe_loop(shared:Shared,stopped:Arc<AtomicBool>,generation:Arc<AtomicU64>) {
     'cycle: while !stopped.load(Ordering::Relaxed) {
-        let config={let mut s=shared.0.lock().unwrap();let now=store::now();if now.saturating_sub(last)>30{ s.probes.clear();s.force=true;shared.1.notify_all();eprintln!("time={now} recovery: execution gap detected; DNS and health revalidation queued");}
+        let last=generation.load(Ordering::Relaxed);
+        let config={let mut s=shared.0.lock().unwrap();let now=store::now();
             let observations=available(&s).into_iter().map(|(n,ip)|{let fresh=n.relay.is_some() || public_ip(&ip);let result=s.probes.get(&probe_key(n,&ip)).filter(|(_,t)|now.saturating_sub(*t)<300).map(|(v,_)|v.as_str()).unwrap_or("unknown");(n.uuid.clone(),if fresh{result.to_string()}else{"unknown".into()})}).collect::<Vec<_>>();
             for(id,result)in observations{s.health.entry(id).or_default().observe(&result,now);}let ids=s.runtime.nodes.iter().map(|n|n.uuid.clone()).collect::<BTreeSet<_>>();s.health.retain(|id,_|ids.contains(id));
             if let Ok(dir)=store::home(){let _=store::save(&dir.join("node-health.json"),&s.health);}s.runtime.config.clone()};
-        last=store::now();
         let jobs={let mut s=shared.0.lock().unwrap();
             let now=store::now();s.probes.retain(|_,(_,t)|now.saturating_sub(*t)<900);
             available(&s).into_iter().filter(|(n,ip)|!ip.is_empty() && (n.relay.is_some() || public_ip(&n.host) || public_ip(ip))).filter_map(|(n,ip)|{
@@ -217,8 +232,7 @@ fn probe_loop(shared:Shared,stopped:Arc<AtomicBool>) {
         for (key,node,ip,interface) in jobs {
             if stopped.load(Ordering::Relaxed) {return;}
             let option=|name:&str|node.options.iter().find(|(k,_)|k==name).map(|(_,v)|v.clone()).unwrap_or_default();
-            if store::now().saturating_sub(last)>30{continue 'cycle;}
-            last=store::now();
+            if generation.load(Ordering::Relaxed)!=last{continue 'cycle;}
             let mut result=(||->Result<String>{
                 if interface.is_none() || node.options.iter().any(|(k,_)|k=="obfs" || k=="obfs-host") {return Ok("unknown".into());}
                 let mut child=Command::new(crate::relay::executable()?).arg("--probe").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()?;
@@ -227,9 +241,7 @@ fn probe_loop(shared:Shared,stopped:Arc<AtomicBool>) {
                 if sent.is_err() {let _=child.kill();let _=child.wait();return Ok("unknown".into());}
                 let deadline=Instant::now()+Duration::from_secs(30);
                 loop {
-                    let now=store::now();
-                    if now.saturating_sub(last)>30 {let _=child.kill();let _=child.wait();return Ok("unknown".into());}
-                    last=now;
+                    if generation.load(Ordering::Relaxed)!=last {let _=child.kill();let _=child.wait();return Ok("unknown".into());}
                     if child.try_wait()?.is_some() {break;}
                     if stopped.load(Ordering::Relaxed) || Instant::now()>=deadline {let _=child.kill();let _=child.wait();return Ok("unknown".into());}
                     thread::sleep(Duration::from_millis(100));
@@ -238,15 +250,18 @@ fn probe_loop(shared:Shared,stopped:Arc<AtomicBool>) {
                 let value:Value=serde_json::from_slice(&output.stdout)?;
                 Ok(match value["result"].as_str(){Some("reachable")=>"reachable",Some("unreachable")=>"unreachable",_=>"unknown"}.into())
             })().unwrap_or_else(|_|"unknown".into());
-            if store::now().saturating_sub(last)>30{continue 'cycle;}
+            if generation.load(Ordering::Relaxed)!=last{continue 'cycle;}
             if result=="unreachable" && dns::preflight(&config,"example.com").is_err(){result="unknown".into();}
-            if store::now().saturating_sub(last)>30{continue 'cycle;}
-            last=store::now();
             let mut s=shared.0.lock().unwrap();
+            if generation.load(Ordering::Relaxed)!=last{continue 'cycle;}
             if s.runtime.nodes.iter().any(|n|n.uuid==node.uuid && probe_key(n,&ip)==key){if node.relay.is_some() && s.relays.lock().unwrap().get(&node.port).is_none_or(|r|r.upstream=="engine_exited" || r.recovery_state=="exhausted"){result="unreachable".into();}s.health.entry(node.uuid.clone()).or_default().observe(&result,store::now());s.probes.insert(key,(result,store::now()));}
             if let Ok(dir)=store::home(){if store::save(&dir.join("autoip-health.json"),&s.probes).is_err(){eprintln!("Could not persist AutoIP health");}}
         }
-        for _ in 0..5 {if stopped.load(Ordering::Relaxed) {return;}thread::sleep(Duration::from_secs(1));}
+        for _ in 0..5 {
+            if stopped.load(Ordering::Relaxed) {return;}
+            if generation.load(Ordering::Relaxed)!=last{break;}
+            thread::sleep(Duration::from_secs(1));
+        }
     }
 }
 fn subscription_audit(dir:&Path,value:&Value)->Result<()> {
@@ -347,7 +362,9 @@ fn serve_owned(dir: &Path, listener: TcpListener, _lock: Lock, runtime: Runtime)
             r.wait();
         }
     })};
-    let probe_worker={let sh=shared.clone();let st=stopped.clone();thread::spawn(move||probe_loop(sh,st))};
+    let generation=Arc::new(AtomicU64::new(0));
+    let wake_worker={let sh=shared.clone();let st=stopped.clone();let g=generation.clone();thread::spawn(move||watch_wake(sh,st,g))};
+    let probe_worker={let sh=shared.clone();let st=stopped.clone();thread::spawn(move||probe_loop(sh,st,generation))};
     let worker={let sh=shared.clone();let st=stopped.clone();let d=dir.to_path_buf();thread::spawn(move||scheduler(d,sh,st))};
     let http={let sh=shared.clone();let st=stopped.clone();let se=server.clone();let d=dir.to_path_buf();let port=gateway.port;let r=refresh.clone();thread::spawn(move||http_server(se,sh,d,port,r,st))};
     loop {
@@ -382,7 +399,7 @@ fn serve_owned(dir: &Path, listener: TcpListener, _lock: Lock, runtime: Runtime)
         if stopped.load(Ordering::Relaxed) {break;}
     }
     stopped.store(true,Ordering::Relaxed);shared.1.notify_all();server.unblock();
-    drop(gateway);let _=http.join();let _=worker.join();let _=probe_worker.join();let _=source_worker.join();let _=fs::remove_file(socket_path);
+    drop(gateway);let _=http.join();let _=worker.join();let _=probe_worker.join();let _=wake_worker.join();let _=source_worker.join();let _=fs::remove_file(socket_path);
     eprintln!("time={} dohsub service stopped normally; pid={}",store::now(),std::process::id());
     Ok(())
 }
@@ -429,3 +446,6 @@ pub fn stop(dir: &Path)->Result<()> {
         assert_eq!(available(&state).len(),13);assert_eq!(health(&state)["published_node_count"],13);assert_eq!(health(&state)["status"],"partial");
     }
 }
+
+#[test]
+fn wake_gap_boundary(){assert!(!execution_gap(100,106));assert!(execution_gap(100,107));assert!(!execution_gap(100,99));}

@@ -17,8 +17,17 @@ pub(crate) fn executable()->Result<std::path::PathBuf> {
     Ok(path)
 }
 #[derive(Clone,serde::Serialize)]
-pub struct RelayHealth {pub dns_state:String,pub dns_expires:u64,pub retry_at:u64,pub upstream:String,pub last_success:u64,pub active:u64,pub peak:u64,pub limit:u64,pub rejected:u64,pub failures:std::collections::BTreeMap<String,u64>,pub closed:std::collections::BTreeMap<String,u64>,pub last_failure:u64,pub last_error:String,pub error_kind:String,pub dns_revision:u64,pub recovery_state:String,pub tcp_retry_at:u64,pub consecutive_failures:u64,pub suppressed:u64}
-impl Default for RelayHealth {fn default()->Self{Self{dns_state:"pending".into(),dns_expires:0,retry_at:0,upstream:"unverified".into(),last_success:0,active:0,peak:0,limit:0,rejected:0,failures:Default::default(),closed:Default::default(),last_failure:0,last_error:String::new(),error_kind:String::new(),dns_revision:0,recovery_state:"ready".into(),tcp_retry_at:0,consecutive_failures:0,suppressed:0}}}
+pub struct FirstReadFailure {connection_id:u64,engine_pid:u32,client_port:u16,elapsed_ms:u64,error_kind:String}
+impl FirstReadFailure {
+    fn parse(v:&serde_json::Value)->Option<Self>{
+        let kind=v["error_kind"].as_str()?;
+        if !matches!(kind,"eof"|"unexpected_eof"|"connection_reset"|"closed"|"broken_pipe"|"timeout"|"refused"|"unreachable"|"address_unavailable"|"resource_exhausted"|"other"){return None;}
+        Some(Self{connection_id:v["connection_id"].as_u64()?,engine_pid:v["engine_pid"].as_u64()?.try_into().ok()?,client_port:v["client_port"].as_u64()?.try_into().ok()?,elapsed_ms:v["elapsed_ms"].as_u64()?,error_kind:kind.into()})
+    }
+}
+#[derive(Clone,serde::Serialize)]
+pub struct RelayHealth {pub last_first_read_failure:Option<FirstReadFailure>,pub dns_state:String,pub dns_expires:u64,pub retry_at:u64,pub upstream:String,pub last_success:u64,pub active:u64,pub peak:u64,pub limit:u64,pub rejected:u64,pub failures:std::collections::BTreeMap<String,u64>,pub closed:std::collections::BTreeMap<String,u64>,pub last_failure:u64,pub last_error:String,pub error_kind:String,pub dns_revision:u64,pub recovery_state:String,pub tcp_retry_at:u64,pub consecutive_failures:u64,pub suppressed:u64}
+impl Default for RelayHealth {fn default()->Self{Self{last_first_read_failure:None,dns_state:"pending".into(),dns_expires:0,retry_at:0,upstream:"unverified".into(),last_success:0,active:0,peak:0,limit:0,rejected:0,failures:Default::default(),closed:Default::default(),last_failure:0,last_error:String::new(),error_kind:String::new(),dns_revision:0,recovery_state:"ready".into(),tcp_retry_at:0,consecutive_failures:0,suppressed:0}}}
 impl RelayHealth {
     fn update(&mut self,value:&serde_json::Value) {
         match value["event"].as_str() {
@@ -45,6 +54,7 @@ impl RelayHealth {
             },
             Some("upstream")=>if let Some(state)=value["upstream"].as_str() {
                 if matches!(state,"dns_failed"|"interface_failed"|"tcp_failed"|"tcp_connected"|"handshake_failed"|"io_failed"|"verified") {self.upstream=state.into();if let Some(kind)=value["error_kind"].as_str() {if matches!(kind,"timeout"|"refused"|"unreachable"|"address_unavailable"|"resource_exhausted"|"other") {self.error_kind=kind.into();}}
+                    if state=="io_failed"{self.last_first_read_failure=FirstReadFailure::parse(value);if let Some(f)=&self.last_first_read_failure{self.error_kind=f.error_kind.clone();}}
                     if state.ends_with("_failed") {self.last_failure=crate::store::now();self.last_error=state.into();*self.failures.entry(state.into()).or_default()+=1;}else if state=="verified" {self.last_success=crate::store::now();}}
             },
             _=>()
@@ -86,7 +96,7 @@ fn spawn_engine(exe:&std::path::Path,input:&[u8],port:u16,health:Health,diagnost
             line.clear();if reader.read_line(&mut line).unwrap_or(0)==0 {break;}
             if line.len()<=4096 {if let Ok(value)=serde_json::from_str(&line) {if let Some(state)=health.lock().unwrap().get_mut(&port) {let revision=state.dns_revision;let dns_retry=state.retry_at;state.update(&value);
                 let now=crate::store::now();let failed=state.last_failure>0;
-                if value["event"]=="recovery" || revision!=state.dns_revision || dns_retry!=state.retry_at || now.saturating_sub(last_log)>=30 || (failed && !logged_failure) {
+                if value["upstream"]=="io_failed" || value["event"]=="recovery" || revision!=state.dns_revision || dns_retry!=state.retry_at || now.saturating_sub(last_log)>=30 || (failed && !logged_failure) {
                     diagnostics.lock().unwrap().record(port,state);last_log=now;logged_failure|=failed;
                 }
             }}}
@@ -129,8 +139,8 @@ impl Engines {
                 let mut started=std::time::Instant::now();
                 let mut last_tick=crate::store::now();
                 loop {
-                    if rx.recv_timeout(Duration::from_secs(1))!=Err(mpsc::RecvTimeoutError::Timeout){break;}
-                    let now=crate::store::now();let resumed=now.saturating_sub(last_tick)>30;last_tick=now;
+                    if rx.recv_timeout(crate::service::WAKE_POLL)!=Err(mpsc::RecvTimeoutError::Timeout){break;}
+                    let now=crate::store::now();let resumed=crate::service::execution_gap(last_tick,now);last_tick=now;
                     if !resumed && matches!(child.try_wait(),Ok(None)){continue;}
                     if resumed{delay=1;eprintln!("time={now} recovery: restarting relay on port {port} after execution gap");}
                     let _=child.kill();let _=child.wait();let _=reader.join();
@@ -195,4 +205,13 @@ impl Engines {
         let mut state=RelayHealth::default();state.update(&serde_json::json!({"event":"upstream","upstream":"dns_failed"}));
         state.update(&serde_json::json!({"event":"dns","dns_state":"ready","dns_expires":crate::store::now()+60,"retry_at":0}));assert_eq!(state.upstream,"unverified");assert_eq!(state.last_success,0);
     }
+}
+
+#[test]
+fn first_read_failure_retains_connection_context(){
+    let mut health=RelayHealth::default();
+    health.update(&serde_json::json!({"event":"upstream","upstream":"io_failed","error_kind":"connection_reset","engine_pid":21,"connection_id":3,"elapsed_ms":1250,"client_port":54321}));
+    health.update(&serde_json::json!({"event":"upstream","upstream":"verified"}));
+    let details=serde_json::to_value(&health).unwrap();
+    assert_eq!(details["last_first_read_failure"],serde_json::json!({"engine_pid":21,"connection_id":3,"elapsed_ms":1250,"client_port":54321,"error_kind":"connection_reset"}));
 }
